@@ -5,7 +5,7 @@ using BTD6CoopP2P.Transport;
 using MelonLoader;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(BTD6CoopP2PMod), ModHelperData.Name, ModHelperData.Version, ModHelperData.RepoOwner)]
+[assembly: MelonInfo(typeof(BTD6CoopP2PMod), ModHelperData.Name, ModHelperData.Version, ModHelperData.Author)]
 [assembly: MelonGame("Ninja Kiwi", "BloonsTD6")]
 
 namespace BTD6CoopP2P;
