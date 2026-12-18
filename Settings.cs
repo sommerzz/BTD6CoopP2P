@@ -39,10 +39,10 @@ public class Settings : ModSettings
         description = "When enabled, gameplay packets are routed directly over P2P UDP instead of Ninja Kiwi's relay while connected."
     };
 
-    public static readonly ModSettingBool ShowOverlay = new(true)
+    public static readonly ModSettingBool LowLatencyLockstep = new(true)
     {
-        displayName = "Show Status Overlay",
-        description = "Displays P2P connection status, direct ping (RTT), and packet counters in the top-left corner during Co-op."
+        displayName = "Low-Latency Input Buffer",
+        description = "Lowers BTD6's Co-op input delay and signoff period to match your direct P2P ping so Play and tower upgrades feel instant."
     };
 
     public static readonly ModSettingBool VerbosePacketLogging = new(false)

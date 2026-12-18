@@ -43,22 +43,6 @@ public class BTD6CoopP2PMod : BloonsTD6Mod
         }
     }
 
-    public override void OnGUI()
-    {
-        if (!Settings.ShowOverlay || !_transport.IsRunning)
-            return;
-
-        var pingText = _transport.LastPingMs >= 0 ? $"{_transport.LastPingMs:F0} ms" : "...";
-        var connText = _transport.IsConnected ? "CONNECTED" : "CONNECTING...";
-        var modeTag = (P2PRole)Settings.Role == P2PRole.Auto ? "AUTO " : "";
-        var line1 = _transport.ActiveRole == P2PRole.Host
-            ? $"{modeTag}P2P HOST :{_transport.LocalPort} [{connText}] | Peers: {_transport.ConnectedPeerCount} | Ping: {pingText}"
-            : $"{modeTag}P2P CLIENT [{connText}] | Ping: {pingText}";
-        var line2 = $"{NKMultiBridge.HookStatus} | TX:{_transport.PacketsSent} RX:{_transport.PacketsReceived} RT:{_transport.Retransmissions}";
-
-        GUI.Box(new Rect(12, 12, 480, 44), $"{line1}\n{line2}");
-    }
-
     public override void OnApplicationQuit()
     {
         _transport.Dispose();
