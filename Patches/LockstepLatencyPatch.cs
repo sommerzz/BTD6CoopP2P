@@ -1,4 +1,3 @@
-using BTD6CoopP2P.Transport;
 using HarmonyLib;
 using Il2CppAssets.Scripts.Unity.Bridge;
 
@@ -7,15 +6,12 @@ namespace BTD6CoopP2P.Patches;
 /// <summary>
 /// Reduces BTD6 Co-op's artificial lockstep input delay when connected over direct P2P.
 ///
-/// Even with a 1-15ms P2P link, BTD6 normally computes `InputDelay`, `InputDelayInSteps`,
-/// and `SignoffPeriod` from Ninja Kiwi's relay latency (often 100-300ms+) plus large safety
-/// margins. These patches feed our real P2P RTT into `NetworkedUnityToSimulation` so
-/// tower placements, upgrades, and Play button presses feel nearly instant.
+/// Uses a single `void` Prefix patch on `NetworkedUnityToSimulation.Update()` to clamp
+/// the `InputDelay` field directly — completely safe on both Windows x64 and macOS ARM64
+/// (avoids patching tiny getters, field accessors, or struct-returning `TimeSpan` methods).
 /// </summary>
 internal static class LockstepLatencyHelper
 {
-    private const double SimulationStepsPerSecond = 60.0;
-
     public static bool IsActive =>
         Settings.LowLatencyLockstep &&
         NKMultiBridge.Transport is { IsConnected: true };
@@ -38,89 +34,21 @@ internal static class LockstepLatencyHelper
         double targetMs = Math.Clamp(GetMeasuredPingMs() * 1.5 + 25.0, 35.0, 250.0);
         return targetMs / 1000.0;
     }
-
-    public static int GetTargetInputDelaySteps()
-    {
-        int steps = (int)Math.Ceiling(GetTargetInputDelaySeconds() * SimulationStepsPerSecond);
-        return Math.Clamp(steps, 2, 15);
-    }
 }
 
-[HarmonyPatch(typeof(NetworkedUnityToSimulation), nameof(NetworkedUnityToSimulation.GetMaxLatency))]
-internal static class NetworkedGetMaxLatencyPatch
+[HarmonyPatch(typeof(NetworkedUnityToSimulation), nameof(NetworkedUnityToSimulation.Update))]
+internal static class NetworkedUpdateLatencyPatch
 {
     [HarmonyPrefix]
-    private static bool Prefix(ref Il2CppSystem.TimeSpan __result)
-    {
-        if (!LockstepLatencyHelper.IsActive)
-            return true;
-
-        __result = Il2CppSystem.TimeSpan.FromMilliseconds(Math.Max(8.0, LockstepLatencyHelper.GetMeasuredPingMs()));
-        return false;
-    }
-}
-
-[HarmonyPatch(typeof(NetworkedUnityToSimulation), nameof(NetworkedUnityToSimulation.GetMaxLatencyVariance))]
-internal static class NetworkedGetMaxLatencyVariancePatch
-{
-    [HarmonyPrefix]
-    private static bool Prefix(ref Il2CppSystem.TimeSpan __result)
-    {
-        if (!LockstepLatencyHelper.IsActive)
-            return true;
-
-        __result = Il2CppSystem.TimeSpan.FromMilliseconds(5.0);
-        return false;
-    }
-}
-
-[HarmonyPatch(typeof(NetworkedUnityToSimulation), nameof(NetworkedUnityToSimulation.InputDelay), MethodType.Getter)]
-internal static class NetworkedInputDelayGetterPatch
-{
-    [HarmonyPostfix]
-    private static void Postfix(ref double __result)
+    private static void Prefix(NetworkedUnityToSimulation __instance)
     {
         if (!LockstepLatencyHelper.IsActive)
             return;
 
         double target = LockstepLatencyHelper.GetTargetInputDelaySeconds();
-        if (__result > target)
+        if (__instance.InputDelay > target)
         {
-            __result = target;
-        }
-    }
-}
-
-[HarmonyPatch(typeof(NetworkedUnityToSimulation), nameof(NetworkedUnityToSimulation.InputDelayInSteps), MethodType.Getter)]
-internal static class NetworkedInputDelayInStepsPatch
-{
-    [HarmonyPostfix]
-    private static void Postfix(ref int __result)
-    {
-        if (!LockstepLatencyHelper.IsActive)
-            return;
-
-        int targetSteps = LockstepLatencyHelper.GetTargetInputDelaySteps();
-        if (__result > targetSteps)
-        {
-            __result = targetSteps;
-        }
-    }
-}
-
-[HarmonyPatch(typeof(NetworkedUnityToSimulation), nameof(NetworkedUnityToSimulation.SignoffPeriod), MethodType.Getter)]
-internal static class NetworkedSignoffPeriodPatch
-{
-    [HarmonyPostfix]
-    private static void Postfix(ref double __result)
-    {
-        if (!LockstepLatencyHelper.IsActive)
-            return;
-
-        double targetSignoff = Math.Clamp(LockstepLatencyHelper.GetTargetInputDelaySeconds() * 0.5, 0.025, 0.08);
-        if (__result > targetSignoff)
-        {
-            __result = targetSignoff;
+            __instance.InputDelay = target;
         }
     }
 }
