@@ -1,43 +1,53 @@
-# BTD6 Co-op P2P (Starter-prosjekt)
+# BTD6 Co-op P2P
 
-En startstruktur for en **MelonLoader + BTD6 Mod Helper**-mod som introduserer et direkte UDP P2P-transportlag for privat Co-op i Bloons TD 6.
+A **MelonLoader + BTD6 Mod Helper** mod that routes Bloons TD 6 Co-op gameplay traffic directly peer-to-peer over Reliable-Ordered UDP instead of bouncing every packet through Ninja Kiwi's relay servers.
 
-## Viktig før du starter
+## How It Works
 
-1. **Kun private lobbies / modded co-op:** Bruk *aldri* nettverksmods i offentlig matchmaking eller på hovedkontoen din uten å være klar over risikoen for å havne i Ninja Kiwis *hacker pool* (to blader på innstillingsikonet). Alle spillere i lobbyen må ha den samme modden.
-2. **Hvorfor BTD6 Co-op lagger:** BTD6 bruker en **deterministisk lockstep**-simulering. Selv med direkte P2P (som kutter turen innom NK sine relay-servere og reduserer ping), vil spillet fortsatt vente på den tregeste spillerens maskin/linje i sene runder.
-3. **NAT / brannmur:** For enkel testing mellom to venner uten å måtte implementere STUN/TURN og UDP hole-punching med én gang, anbefales **Tailscale**, **ZeroTier** eller **LAN** (eller port forwarding på UDP-port `27066`).
+1. **Zero-Config Auto Mode (default):**
+   - **Player 1** (the lobby creator who clicks Start) automatically becomes the **P2P Host**.
+   - **Players 2–4** (anyone joining via the lobby code) automatically become **P2P Clients**.
+2. **Automatic Signaling & NAT Traversal:**
+   - Each player automatically discovers their local IPv4 addresses (LAN / Tailscale / ZeroTier) and public NAT-mapped `IP:Port` via RFC 5389 STUN (`StunClient.cs`).
+   - Candidate endpoints are exchanged transparently over the existing Ninja Kiwi lobby using an internal `"P2PS"` signal code (filtered out before BTD6 processes `ReceiveQueue`).
+   - Host and Clients perform simultaneous UDP hole punching and lock onto the fastest direct route.
+3. **Hybrid Routing:**
+   - Ninja Kiwi control messages (`"NKM"` — join, lobby codes, keepalive) stay on the NK relay so lobby creation and invites work natively.
+   - All gameplay packets (tower placements, upgrades, abilities, cash transfers, lockstep sync) are intercepted in `NKMultiConnection.Send()` and delivered directly over our zero-dependency Reliable-Ordered UDP transport (`P2PTransport.cs`), then injected straight into `NKMultiConnection.ReceiveQueue`.
+   - If a strict NAT/firewall blocks direct UDP, the game seamlessly falls back to the NK relay without disconnecting.
 
-## Prosjektstruktur
+## Important Notes
 
-- `BTD6CoopP2P.csproj` — .NET 6.0-prosjekt som importerer `btd6.targets` fra BTD6 Mod Helper.
-- `ModHelperData.cs` — Metadata for Mod Helper.
-- `Settings.cs` — Innstillinger i spillet (Rolle: Host/Client/Disabled, IP, UDP-port, logging).
-- `BTD6CoopP2PMod.cs` — Hovedklassen (`BloonsTD6Mod`), oppdateringsløkke og enkel ping-overlay.
-- `Transport/P2PTransport.cs` — Komplett UDP-transportlag (handshake, ping/pong RTT-måling, stjernetopologi via Host, trådsikker kø for Unitys hovedtråd).
-- `Patches/NKMultiBridge.cs` — Bro mot BTD6 sitt interne `NKMulti`-lag + innebygd refleksjons-inspektør som logger eksakte klasser/metoder i din spillversjon.
+- **Private Lobbies Only:** All players in the match must have `BTD6CoopP2P.dll` installed. Do not use networking mods in public matchmaking to avoid being flagged into Ninja Kiwi's hacker pool.
+- **Lockstep & Late-Game Lag:** Direct P2P eliminates relay server latency (ping), making tower placements and upgrades feel much more responsive. However, BTD6 uses deterministic lockstep simulation, so CPU/FPS bottlenecks in very late rounds (e.g. Round 150+) will still wait on the slowest machine.
 
-## Kom i gang
+## Installation (Players)
 
-### 1. Forutsetninger
-- BTD6 på Steam/Epic med **MelonLoader** (0.6+) og **BTD6 Mod Helper** installert.
-- Start spillet én gang slik at Mod Helper oppretter:
-  `C:\Users\<Brukernavn>\Documents\BTD6 Mod Sources\btd6.targets`
-- **.NET 6.0 SDK** installert.
+1. Install **MelonLoader** (0.6+) and **BTD6 Mod Helper**.
+2. Drop `BTD6CoopP2P.dll` into your `BloonsTD6\Mods\` folder.
+3. Launch BTD6 and create/join a **private** Co-op lobby as normal — no settings need to be changed!
 
-### 2. Bygg modden
-Kjør i prosjektmappen:
+## Building from Source
+
+### Requirements
+- Bloons TD 6 with **MelonLoader** + **BTD6 Mod Helper** installed (launched at least once so `MelonLoader\Il2CppAssemblies\` is generated).
+- **.NET 6.0 SDK** (`winget install Microsoft.DotNet.SDK.6`).
+
+### Build & Auto-Install
 ```powershell
-dotnet build
+.\build_and_install.ps1
 ```
-Når `btd6.targets` blir funnet, kompileres `BTD6CoopP2P.dll` og kopieres automatisk inn i BTD6 sin `Mods`-mappe.
+Or directly via `dotnet`:
+```powershell
+dotnet build BTD6CoopP2P.csproj -c Release
+```
+*(If your BTD6 installation is not in the default Steam directory, pass `-p:BloonsTD6="D:\Path\To\BloonsTD6"`.)*
 
-### 3. Finn riktige `NKMulti`-hooks i din spillversjon
-1. Start BTD6 med modden installert (innstillingen **Logg NKMulti-typer ved oppstart** er på som standard).
-2. Se i MelonLoader-konsollen etter linjene som starter med `[P2P Inspector]`.
-3. Du kan også åpne `<BTD6>\MelonLoader\Il2CppAssemblies\NinjaKiwi.NKMulti.dll` (og `Assembly-CSharp.dll`) i **dnSpy** eller **ILSpy** for å se eksakt hvordan `NKMultiGameInterface` og `NKMultiConnection` serialiserer og mottar meldinger.
-4. Implementer Harmony-patchene nederst i `Patches/NKMultiBridge.cs` og koble dem til `TrySendOverP2P` og `HandleIncomingP2PPayload`.
+## Project Structure
 
-### 4. Neste steg videre
-- **Reliable UDP:** Ren UDP kan miste pakker. BTD6 sin lockstep tåler ikke tapte kommandoer, så neste naturlige steg er å bytte ut `UdpClient` i `P2PTransport.cs` med **LiteNetLib** (eller Steam Networking Sockets) for *reliable ordered* levering.
-- **Lobby-synk:** Behold gjerne NK sin lobby for matchmaking/kode-deling, og bytt over til P2P først når kampen starter — da slipper du å gjenskape hele lobby-UI-et.
+- `BTD6CoopP2P.csproj` — .NET 6.0 project referencing BTD6's MelonLoader / Il2Cpp assemblies and auto-copying the built DLL to `Mods\`.
+- `BTD6CoopP2PMod.cs` — Main `BloonsTD6Mod` entry point, update loop, and live ping/status overlay.
+- `Settings.cs` — In-game Mod Helper settings (`Auto` / `Host` / `Client` / `Disabled`, port, overlay, verbose logging).
+- `Patches/NKMultiBridge.cs` — Harmony patches on `NKMultiConnection` (`Send`, `Receive`, `Dispose`) and automatic lobby signaling.
+- `Transport/P2PTransport.cs` — Zero-dependency Reliable-Ordered UDP transport with ACKs, retransmission, fragmentation/reassembly, and star-topology relay.
+- `Transport/StunClient.cs` — Minimal RFC 5389 STUN client for public NAT endpoint discovery.

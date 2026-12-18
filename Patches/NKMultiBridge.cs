@@ -10,25 +10,25 @@ using MelonLoader;
 namespace BTD6CoopP2P.Patches;
 
 /// <summary>
-/// Automatisk Harmony-bro mot BTD6 sin `NKMultiConnection`.
+/// Automatic Harmony bridge for BTD6's `NKMultiConnection`.
 ///
-/// Slik fungerer Auto-modus (null konfigurasjon):
-/// 1. Når en Co-op-lobby starter, ser vi `connection.PlayerNumber`:
-///    - PlayerNumber == 1 (den som opprettet lobbyen og trykker Start) -> blir automatisk P2P Host.
-///    - PlayerNumber > 1  (de som joiner med lobbykoden) -> blir automatisk P2P Client.
-/// 2. Begge parter utveksler automatisk sine IP:Port-kandidater (LAN + Tailscale + STUN offentlig IP)
-///    over NK-lobbyen ved hjelp av en egen signalkode ("P2PS") som fjernes før BTD6 ser den.
-/// 3. Host og Client gjør samtidig UDP hole-punching mot hverandre og kobler seg sammen automatisk.
-/// 4. Når P2P er tilkoblet, rutes alle spillpakker direkte over P2P UDP; kontrollmeldinger ("NKM")
-///    blir værende på NK-serveren så lobbyen holder seg stabil.
-/// 5. Når kampen avsluttes (`Dispose`), ryddes P2P-tilkoblingen opp automatisk.
+/// How Auto mode works (zero configuration):
+/// 1. When a Co-op lobby connects, we inspect `connection.PlayerNumber`:
+///    - PlayerNumber == 1 (the lobby creator who clicks Start) -> automatically starts as P2P Host.
+///    - PlayerNumber > 1  (players joining via lobby code) -> automatically starts as P2P Client.
+/// 2. Both sides automatically exchange their IP:Port candidates (LAN + Tailscale/ZeroTier + STUN public IP)
+///    over the NK lobby using a custom signal code ("P2PS") that is stripped before BTD6 reads ReceiveQueue.
+/// 3. Host and Clients perform simultaneous UDP hole punching and lock onto the fastest direct route.
+/// 4. Once connected, all gameplay packets are routed directly over P2P UDP, while NK control messages ("NKM")
+///    remain on the NK relay to keep the lobby session alive.
+/// 5. When the match ends (`Dispose`), the P2P session is automatically stopped and cleaned up.
 /// </summary>
 public static class NKMultiBridge
 {
     private const string SignalCode = "P2PS";
 
     public static P2PTransport? Transport { get; set; }
-    public static string HookStatus { get; private set; } = "Venter på Co-op lobby";
+    public static string HookStatus { get; private set; } = "Waiting for Co-op lobby";
     public static long InterceptedOutCount { get; private set; }
     public static long InjectedInCount { get; private set; }
     public static int ActivePlayerNumber { get; private set; }
@@ -62,7 +62,7 @@ public static class NKMultiBridge
         if (Transport == null || !Transport.IsRunning)
             return;
 
-        // Send automatisk P2P-signalering (våre IP:Port-kandidater) over NK-lobbyen
+        // Periodically broadcast our P2P candidate endpoints over the NK lobby
         if ((P2PRole)Settings.Role == P2PRole.Auto)
         {
             MaybeSendSignaling(connection);
@@ -87,12 +87,12 @@ public static class NKMultiBridge
             if (string.Equals(code, controlCode, StringComparison.Ordinal) ||
                 string.Equals(code, SignalCode, StringComparison.Ordinal))
             {
-                // Behold NK-kontrollmeldinger og våre egne P2P-signalmeldinger på NK-serveren
+                // Keep NK control messages and our P2P signaling messages on the NK relay
                 keepForRelay.Add(msg);
                 continue;
             }
 
-            // Send spillpakken direkte over P2P!
+            // Route gameplay packet directly over P2P!
             var serialized = SerializeMessage(code, msg.bytes);
             Transport.SendGamePayload(serialized);
             InterceptedOutCount++;
@@ -108,7 +108,7 @@ public static class NKMultiBridge
             sendQueue.Enqueue(relayMsg);
         }
 
-        HookStatus = $"P2P aktiv (OUT:{InterceptedOutCount} IN:{InjectedInCount})";
+        HookStatus = $"P2P active (OUT:{InterceptedOutCount} IN:{InjectedInCount})";
     }
 
     internal static void OnConnectionReceivePostfix(NKMultiConnection connection)
@@ -119,7 +119,7 @@ public static class NKMultiBridge
         if (recvQueue == null || recvQueue.Count == 0)
             return;
 
-        // Plukk ut eventuelle "P2PS" signalmeldinger før BTD6 leser ReceiveQueue
+        // Strip any "P2PS" signaling messages before BTD6 consumes ReceiveQueue
         int count = recvQueue.Count;
         bool foundSignal = false;
         var filtered = new List<Message>(count);
@@ -147,7 +147,7 @@ public static class NKMultiBridge
 
         if (foundSignal && Settings.VerbosePacketLogging)
         {
-            MelonLogger.Msg("[P2P] Behandlet og filtrerte P2PS-signalmelding fra lobbyen.");
+            MelonLogger.Msg("[P2P] Processed and filtered P2PS signaling message from lobby.");
         }
     }
 
@@ -160,11 +160,11 @@ public static class NKMultiBridge
         ActivePlayerNumber = 0;
         InterceptedOutCount = 0;
         InjectedInCount = 0;
-        HookStatus = "Venter på Co-op lobby";
+        HookStatus = "Waiting for Co-op lobby";
 
         if ((P2PRole)Settings.Role == P2PRole.Auto && Transport != null && Transport.IsRunning)
         {
-            MelonLogger.Msg("[P2P] Co-op avsluttet — stopper automatisk P2P-økt.");
+            MelonLogger.Msg("[P2P] Co-op ended — stopping automatic P2P session.");
             Transport.Stop();
         }
     }
@@ -187,21 +187,21 @@ public static class NKMultiBridge
         {
             if (ActivePlayerNumber == 1)
             {
-                MelonLogger.Msg("[P2P Auto] Du er Spiller 1 (Host) -> starter automatisk P2P Host!");
+                MelonLogger.Msg("[P2P Auto] You are Player 1 (Host) -> starting P2P Host automatically!");
                 Transport.StartHost(Settings.Port);
-                HookStatus = "Auto-Host klar (venter på spillere)";
+                HookStatus = "Auto-Host ready (waiting for peers)";
             }
             else
             {
-                MelonLogger.Msg($"[P2P Auto] Du er Spiller {ActivePlayerNumber} (Client) -> kobler automatisk til Host via lobbyen!");
+                MelonLogger.Msg($"[P2P Auto] You are Player {ActivePlayerNumber} (Client) -> connecting to Host via lobby!");
                 Transport.StartClient();
-                HookStatus = "Auto-Client (søker etter Host...)";
+                HookStatus = "Auto-Client (searching for Host...)";
             }
         }
         catch (Exception ex)
         {
-            MelonLogger.Error($"[P2P Auto] Kunne ikke starte automatisk P2P: {ex.Message}");
-            HookStatus = $"Feil: {ex.Message}";
+            MelonLogger.Error($"[P2P Auto] Failed to start automatic P2P: {ex.Message}");
+            HookStatus = $"Error: {ex.Message}";
         }
     }
 
@@ -210,8 +210,6 @@ public static class NKMultiBridge
         if (Transport == null || !Transport.IsRunning) return;
 
         var now = _signalClock.ElapsedMilliseconds;
-        // Host annonserer hvert 2.5s (så nye spillere som joiner lobbyen alltid får adressen).
-        // Client annonserer hvert 2s frem til den er tilkoblet Host.
         long intervalMs = Transport.ActiveRole == P2PRole.Host
             ? (Transport.ConnectedPeerCount > 0 ? 5000 : 2000)
             : (Transport.IsConnected ? 15_000 : 2000);
@@ -236,7 +234,7 @@ public static class NKMultiBridge
 
         if (Settings.VerbosePacketLogging)
         {
-            MelonLogger.Msg($"[P2P Signal ->] Sendte {candidates.Count} kandidat(er) som Spiller {ActivePlayerNumber}.");
+            MelonLogger.Msg($"[P2P Signal ->] Advertised {candidates.Count} candidate(s) as Player {ActivePlayerNumber}.");
         }
     }
 
@@ -249,25 +247,25 @@ public static class NKMultiBridge
         if (!TryDeserializeSignal(managed, out int senderPlayerNum, out bool senderIsHost, out var candidates))
             return;
 
-        // Ignorer egne signaler hvis relayet ekkoer dem tilbake
+        // Ignore our own echoed signals
         if (senderPlayerNum == ActivePlayerNumber)
             return;
 
         if (Settings.VerbosePacketLogging)
         {
-            MelonLogger.Msg($"[P2P Signal <-] Mottok {candidates.Count} kandidat(er) fra Spiller {senderPlayerNum} (Host={senderIsHost}).");
+            MelonLogger.Msg($"[P2P Signal <-] Received {candidates.Count} candidate(s) from Player {senderPlayerNum} (Host={senderIsHost}).");
         }
 
         if (Transport.ActiveRole == P2PRole.Client && senderIsHost)
         {
             Transport.AddRemoteCandidates(candidates);
-            // Send våre egne kandidater tilbake umiddelbart slik at Host kan gjøre samtidig UDP hole-punch!
+            // Reply immediately with our candidates so Host can perform simultaneous UDP hole punching
             SendSignalingNow(connection);
         }
         else if (Transport.ActiveRole == P2PRole.Host && !senderIsHost)
         {
             Transport.AddRemoteCandidates(candidates);
-            // Svar umiddelbart med våre kandidater til den nye klienten
+            // Reply immediately with our candidates to the newly joined client
             SendSignalingNow(connection);
         }
     }
@@ -279,7 +277,7 @@ public static class NKMultiBridge
 
         if (!TryDeserializeMessage(packet.Payload, out var code, out var body))
         {
-            MelonLogger.Warning($"[P2P <- IN] Ugyldig pakkeformat ({packet.Payload.Length} bytes).");
+            MelonLogger.Warning($"[P2P <- IN] Invalid packet format ({packet.Payload.Length} bytes).");
             return;
         }
 
@@ -292,19 +290,19 @@ public static class NKMultiBridge
 
             if (Settings.VerbosePacketLogging)
             {
-                MelonLogger.Msg($"[P2P <- IN] Injisert code='{code}', bytes={body.Length} fra {packet.Sender}");
+                MelonLogger.Msg($"[P2P <- IN] Injected code='{code}', bytes={body.Length} from {packet.Sender}");
             }
 
-            HookStatus = $"P2P aktiv (OUT:{InterceptedOutCount} IN:{InjectedInCount})";
+            HookStatus = $"P2P active (OUT:{InterceptedOutCount} IN:{InjectedInCount})";
         }
         catch (Exception ex)
         {
-            MelonLogger.Error($"[P2P <- IN] Feil ved injeksjon i ReceiveQueue: {ex.Message}");
+            MelonLogger.Error($"[P2P <- IN] Failed to inject into ReceiveQueue: {ex.Message}");
         }
     }
 
     /// <summary>
-    /// Signalformat: [1 byte playerNum] [1 byte isHost] [1 byte count] + count * ([4 bytes IPv4] [2 bytes port])
+    /// Signal format: [1 byte playerNum] [1 byte isHost] [1 byte count] + count * ([4 bytes IPv4] [2 bytes port])
     /// </summary>
     private static byte[] SerializeSignal(int playerNum, bool isHost, List<IPEndPoint> candidates)
     {

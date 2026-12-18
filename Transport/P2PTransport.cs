@@ -25,11 +25,11 @@ public readonly record struct IncomingPayload(
 );
 
 /// <summary>
-/// Null-avhengighets Reliable-Ordered UDP-transportlag for BTD6 Co-op med:
-/// - Automatisk STUN-oppdagelse av offentlig IP:Port + UDP hole punching
-/// - Garantert rekkefølge og levering (sekvensnummer, ACK, retransmisjon)
-/// - Automatisk fragmentering og sammensetting for store sync-pakker (> 1100 bytes)
-/// - Host fungerer som stjerne-relay for 2-4 spillere
+/// Zero-dependency Reliable-Ordered UDP transport layer for BTD6 Co-op featuring:
+/// - Automatic STUN public endpoint discovery and simultaneous UDP hole punching
+/// - Guaranteed in-order delivery (sequence numbers, ACKs, automatic retransmission)
+/// - Automatic fragmentation and reassembly for large sync packets (> 1100 bytes)
+/// - Star-topology relay through Host for 2-4 players
 /// </summary>
 public sealed class P2PTransport : IDisposable
 {
@@ -71,7 +71,7 @@ public sealed class P2PTransport : IDisposable
         }
         catch (SocketException)
         {
-            // Hvis porten er opptatt (f.eks. to instanser på samme PC), velg en ledig port
+            // Fall back to an ephemeral port if preferredPort is in use (e.g. multiple local instances)
             _udp = new UdpClient(0);
         }
 
@@ -81,7 +81,7 @@ public sealed class P2PTransport : IDisposable
         StartReceiveLoop();
         QueryStunServersAsync();
 
-        MelonLogger.Msg($"[P2P] Host startet på UDP port {LocalPort}.");
+        MelonLogger.Msg($"[P2P] Host started on UDP port {LocalPort}.");
     }
 
     public void StartClient(string? hostIp = null, int port = 0)
@@ -102,23 +102,23 @@ public sealed class P2PTransport : IDisposable
             {
                 var addresses = Dns.GetHostAddresses(hostIp);
                 ip = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
-                     ?? throw new ArgumentException($"Kunne ikke finne IPv4-adresse for '{hostIp}'.");
+                     ?? throw new ArgumentException($"Could not resolve IPv4 address for '{hostIp}'.");
             }
 
             var ep = new IPEndPoint(ip, port);
             _hostEndPoint = ep;
             AddRemoteCandidates(new[] { ep });
-            MelonLogger.Msg($"[P2P] Client kobler til {ep}...");
+            MelonLogger.Msg($"[P2P] Client connecting to {ep}...");
         }
         else
         {
-            MelonLogger.Msg($"[P2P] Auto-Client klar på lokal UDP port {LocalPort}. Venter på Host-kandidater fra lobbyen...");
+            MelonLogger.Msg($"[P2P] Auto-Client ready on local UDP port {LocalPort}. Waiting for Host candidates from lobby...");
         }
     }
 
     /// <summary>
-    /// Legger til kandidat-adresser (LAN, Tailscale, STUN offentlig IP:Port) mottatt via NK-lobbyen
-    /// og sender umiddelbart UDP hole-punch / handshake-pakker.
+    /// Registers remote candidate endpoints (LAN, Tailscale/ZeroTier, STUN public IP:Port)
+    /// received via the NK lobby and immediately sends UDP hole-punch / handshake packets.
     /// </summary>
     public void AddRemoteCandidates(IEnumerable<IPEndPoint> candidates)
     {
@@ -129,7 +129,6 @@ public sealed class P2PTransport : IDisposable
         {
             if (ep.Port <= 0 || IPAddress.IsLoopback(ep.Address))
             {
-                // Tillat loopback kun hvis det er eksplisitt 127.0.0.1 for lokal testing
                 if (!ep.Address.Equals(IPAddress.Loopback))
                     continue;
             }
@@ -139,7 +138,7 @@ public sealed class P2PTransport : IDisposable
                 addedAny = true;
                 if (Settings.VerbosePacketLogging)
                 {
-                    MelonLogger.Msg($"[P2P] La til kandidat: {ep}");
+                    MelonLogger.Msg($"[P2P] Added remote candidate: {ep}");
                 }
             }
         }
@@ -151,7 +150,7 @@ public sealed class P2PTransport : IDisposable
     }
 
     /// <summary>
-    /// Returnerer alle våre nåbare IPv4-endepunkter (STUN offentlig IP:Port + LAN/Tailscale/ZeroTier).
+    /// Returns all reachable IPv4 endpoints (STUN public IP:Port + LAN/Tailscale/ZeroTier).
     /// </summary>
     public List<IPEndPoint> GetAdvertiseCandidates()
     {
@@ -185,7 +184,7 @@ public sealed class P2PTransport : IDisposable
         }
         catch
         {
-            // Ignorer nettverksgrensesnitt-feil
+            // Ignore network interface enumeration errors
         }
 
         return list;
@@ -204,7 +203,7 @@ public sealed class P2PTransport : IDisposable
         }
         catch
         {
-            // Ignorer feil under nedstenging
+            // Ignore shutdown errors
         }
 
         _cts?.Cancel();
@@ -225,7 +224,7 @@ public sealed class P2PTransport : IDisposable
         PacketsSent = 0;
         PacketsReceived = 0;
         Retransmissions = 0;
-        MelonLogger.Msg("[P2P] Transport stoppet.");
+        MelonLogger.Msg("[P2P] Transport stopped.");
     }
 
     public void SendGamePayload(byte[] payload)
@@ -265,7 +264,7 @@ public sealed class P2PTransport : IDisposable
 
         var now = _clock.ElapsedMilliseconds;
 
-        // Send periodiske punch/handshake-pakker til kandidater så lenge vi ikke er ferdig tilkoblet
+        // Periodically send punch/handshake probes to candidates while establishing connection
         if (_punchCandidates.Count > 0 && now - _lastPunchAttemptMs >= 500)
         {
             if (ActiveRole == P2PRole.Client && !_clientConnected)
@@ -278,13 +277,13 @@ public sealed class P2PTransport : IDisposable
             }
         }
 
-        // 1. Prosesser alle innkommende UDP-pakker
+        // 1. Process incoming UDP packets
         while (_rawInbox.TryDequeue(out var item))
         {
             ProcessRawPacket(item.Sender, item.Raw, now, onGamePayload);
         }
 
-        // 2. Retransmitter ubesvarte reliable-pakker og sjekk timeout
+        // 2. Retransmit unacked reliable packets and check peer timeouts
         List<string>? timedOutPeers = null;
         foreach (var (key, peer) in _peers)
         {
@@ -311,7 +310,7 @@ public sealed class P2PTransport : IDisposable
             foreach (var key in timedOutPeers)
             {
                 _peers.Remove(key);
-                MelonLogger.Warning($"[P2P] Peer fikk timeout og ble koblet fra: {key}");
+                MelonLogger.Warning($"[P2P] Peer timed out and disconnected: {key}");
                 if (ActiveRole == P2PRole.Client && _hostEndPoint?.ToString() == key)
                 {
                     _clientConnected = false;
@@ -323,7 +322,7 @@ public sealed class P2PTransport : IDisposable
 
     private void ProcessRawPacket(IPEndPoint sender, byte[] buffer, long now, Action<IncomingPayload> onGamePayload)
     {
-        // Sjekk om det er et STUN-svar (offentlig NAT-adresse)
+        // Check for STUN binding response (public NAT address)
         if (StunClient.IsStunPacket(buffer))
         {
             if (StunClient.TryParseBindingResponse(buffer, out var mapped) && mapped != null)
@@ -331,7 +330,7 @@ public sealed class P2PTransport : IDisposable
                 if (PublicEndPoint == null || !PublicEndPoint.Equals(mapped))
                 {
                     PublicEndPoint = mapped;
-                    MelonLogger.Msg($"[P2P] STUN fant offentlig endepunkt: {PublicEndPoint}");
+                    MelonLogger.Msg($"[P2P] STUN discovered public endpoint: {PublicEndPoint}");
                 }
             }
             return;
@@ -352,7 +351,6 @@ public sealed class P2PTransport : IDisposable
         {
             case P2PPacketType.Punch:
             {
-                // Hvis vi får en Punch fra en klient som Host, svar med HandshakeAck for å åpne forbindelsen
                 if (ActiveRole == P2PRole.Host)
                 {
                     var peer = GetOrCreatePeer(sender, now);
@@ -374,7 +372,7 @@ public sealed class P2PTransport : IDisposable
                 SendControl(sender, P2PPacketType.HandshakeAck, Array.Empty<byte>());
                 if (isNew)
                 {
-                    MelonLogger.Msg($"[P2P] Peer koblet til: {sender} (totalt: {_peers.Count})");
+                    MelonLogger.Msg($"[P2P] Peer connected: {sender} (total: {_peers.Count})");
                 }
                 break;
             }
@@ -387,7 +385,7 @@ public sealed class P2PTransport : IDisposable
                     _clientConnected = true;
                     var hostPeer = GetOrCreatePeer(sender, now);
                     hostPeer.LastSeenMs = now;
-                    MelonLogger.Msg($"[P2P] Tilkoblet Host automatisk via {sender}!");
+                    MelonLogger.Msg($"[P2P] Connected to Host automatically via {sender}!");
                     SendPing();
                 }
                 break;
@@ -412,7 +410,7 @@ public sealed class P2PTransport : IDisposable
                     LastPingMs = Math.Max(0, now - sentTime);
                     if (Settings.VerbosePacketLogging)
                     {
-                        MelonLogger.Msg($"[P2P] RTT til {sender}: {LastPingMs:F0} ms");
+                        MelonLogger.Msg($"[P2P] RTT to {sender}: {LastPingMs:F0} ms");
                     }
                 }
                 break;
@@ -490,7 +488,7 @@ public sealed class P2PTransport : IDisposable
             {
                 if (_peers.Remove(key))
                 {
-                    MelonLogger.Msg($"[P2P] Peer koblet fra: {sender}");
+                    MelonLogger.Msg($"[P2P] Peer disconnected: {sender}");
                 }
                 if (ActiveRole == P2PRole.Client && _hostEndPoint?.ToString() == key)
                 {
@@ -534,7 +532,7 @@ public sealed class P2PTransport : IDisposable
                 }
                 catch
                 {
-                    // Prøv neste STUN-server
+                    // Try next STUN server
                 }
             }
         });
@@ -628,7 +626,7 @@ public sealed class P2PTransport : IDisposable
         {
             if (Settings.VerbosePacketLogging)
             {
-                MelonLogger.Warning($"[P2P] Sendefeil til {target}: {ex.Message}");
+                MelonLogger.Warning($"[P2P] Send error to {target}: {ex.Message}");
             }
         }
     }
@@ -669,11 +667,11 @@ public sealed class P2PTransport : IDisposable
                 }
                 catch (SocketException)
                 {
-                    // Ignorer Windows ICMP Port Unreachable på UDP
+                    // Ignore Windows ICMP Port Unreachable on UDP sockets
                 }
                 catch (Exception ex)
                 {
-                    MelonLogger.Warning($"[P2P] Mottaksfeil: {ex.Message}");
+                    MelonLogger.Warning($"[P2P] Receive error: {ex.Message}");
                 }
             }
         }, token);
@@ -688,7 +686,7 @@ public sealed class P2PTransport : IDisposable
         }
         catch
         {
-            // Ignorer
+            // Ignore on non-Windows platforms
         }
     }
 

@@ -19,7 +19,7 @@ public class BTD6CoopP2PMod : BloonsTD6Mod
     public override void OnApplicationStart()
     {
         NKMultiBridge.Transport = _transport;
-        MelonLogger.Msg($"{ModHelperData.Name} v{ModHelperData.Version} lastet! Modus: {(P2PRole)Settings.Role}");
+        MelonLogger.Msg($"{ModHelperData.Name} v{ModHelperData.Version} loaded! Mode: {(P2PRole)Settings.Role}");
         ApplyManualRoleSettings();
     }
 
@@ -49,7 +49,7 @@ public class BTD6CoopP2PMod : BloonsTD6Mod
             return;
 
         var pingText = _transport.LastPingMs >= 0 ? $"{_transport.LastPingMs:F0} ms" : "...";
-        var connText = _transport.IsConnected ? "TILKOBLET" : "KOBLER TIL...";
+        var connText = _transport.IsConnected ? "CONNECTED" : "CONNECTING...";
         var modeTag = (P2PRole)Settings.Role == P2PRole.Auto ? "AUTO " : "";
         var line1 = _transport.ActiveRole == P2PRole.Host
             ? $"{modeTag}P2P HOST :{_transport.LocalPort} [{connText}] | Peers: {_transport.ConnectedPeerCount} | Ping: {pingText}"
@@ -73,7 +73,7 @@ public class BTD6CoopP2PMod : BloonsTD6Mod
             switch ((P2PRole)Settings.Role)
             {
                 case P2PRole.Auto:
-                    // I Auto-modus startes/stoppes P2P automatisk av NKMultiBridge når Co-op lobby åpnes/lukkes.
+                    // In Auto mode, P2P is started and stopped automatically by NKMultiBridge when a Co-op lobby opens/closes.
                     _transport.Stop();
                     break;
                 case P2PRole.Host:
@@ -90,7 +90,7 @@ public class BTD6CoopP2PMod : BloonsTD6Mod
         }
         catch (Exception ex)
         {
-            MelonLogger.Error($"[P2P] Kunne ikke starte modus {_lastAppliedRole}: {ex.Message}");
+            MelonLogger.Error($"[P2P] Failed to start mode {_lastAppliedRole}: {ex.Message}");
             _transport.Stop();
         }
     }

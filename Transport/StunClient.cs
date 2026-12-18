@@ -4,8 +4,8 @@ using System.Security.Cryptography;
 namespace BTD6CoopP2P.Transport;
 
 /// <summary>
-/// Minimal RFC 5389 STUN-klient for å finne vår offentlige NAT-IP og port
-/// på nøyaktig samme UDP-socket som brukes til P2P (muliggjør automatisk UDP hole punching).
+/// Minimal RFC 5389 STUN client for discovering our public NAT-mapped IP:Port
+/// on the exact same UDP socket used for P2P (enabling automatic UDP hole punching).
 /// </summary>
 public static class StunClient
 {
@@ -91,7 +91,7 @@ public static class StunClient
                 return true;
             }
 
-            // STUN-attributter er 4-byte aligned
+            // STUN attributes are 4-byte aligned
             offset += (attrLen + 3) & ~3;
         }
 

@@ -15,39 +15,39 @@ public class Settings : ModSettings
 {
     public static readonly ModSettingEnum<P2PRole> Role = new(P2PRole.Auto)
     {
-        displayName = "P2P Modus",
-        description = "Auto (anbefalt): Lobby-skaperen blir automatisk Host og de som joiner koden kobler seg til automatisk. Kan også overstyres manuelt."
+        displayName = "P2P Mode",
+        description = "Auto (recommended): The lobby creator automatically becomes Host and joiners connect automatically via the lobby. Can also be overridden manually."
     };
 
     public static readonly ModSettingString HostAddress = new("127.0.0.1")
     {
-        displayName = "Manuell Host IP (kun ved Client-modus)",
-        description = "Brukes kun hvis P2P Modus er satt manuelt til Client. I Auto-modus hentes IP automatisk via lobbyen."
+        displayName = "Manual Host IP (Client mode only)",
+        description = "Only used when P2P Mode is manually set to Client. In Auto mode, endpoints are exchanged automatically over the lobby."
     };
 
     public static readonly ModSettingInt Port = new(27066)
     {
         displayName = "UDP Port",
-        description = "Foretrukket UDP-port for Host (faller tilbake til ledig port hvis opptatt).",
+        description = "Preferred UDP port for Host (falls back to an ephemeral port if already in use).",
         min = 1024,
         max = 65535
     };
 
     public static readonly ModSettingBool InterceptNKTraffic = new(true)
     {
-        displayName = "Rute Co-op trafikk over P2P",
-        description = "Når på: spillpakker sendes direkte over P2P i stedet for NK-relay så lenge P2P er tilkoblet."
+        displayName = "Route Co-op Traffic Over P2P",
+        description = "When enabled, gameplay packets are routed directly over P2P UDP instead of Ninja Kiwi's relay while connected."
     };
 
     public static readonly ModSettingBool ShowOverlay = new(true)
     {
-        displayName = "Vis status-overlay",
-        description = "Viser P2P-status, ping (RTT) og pakketellere øverst til venstre når du er i Co-op."
+        displayName = "Show Status Overlay",
+        description = "Displays P2P connection status, direct ping (RTT), and packet counters in the top-left corner during Co-op."
     };
 
     public static readonly ModSettingBool VerbosePacketLogging = new(false)
     {
-        displayName = "Detaljert pakkelogging",
-        description = "Logger sendte/mottatte P2P-pakker og signalering i MelonLoader-konsollen."
+        displayName = "Verbose Packet Logging",
+        description = "Logs sent/received P2P packets and signaling events to the MelonLoader console."
     };
 }
