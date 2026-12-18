@@ -48,7 +48,6 @@
   </ItemGroup>
 
   <Target Name="CopyModToGame" AfterTargets="Build" Condition="Exists('$(BloonsTD6)\Mods')">
-    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(BloonsTD6)\Mods" />
-    <Message Text="Copied $(TargetFileName) to $(BloonsTD6)\Mods" Importance="high" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(BloonsTD6)\Mods" Retries="1" RetryDelayMilliseconds="200" ContinueOnError="true" />
   </Target>
 </Project>

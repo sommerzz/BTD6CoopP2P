@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Net;
-using System.Text;
 using BTD6CoopP2P.Transport;
 using HarmonyLib;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
@@ -10,172 +9,196 @@ using MelonLoader;
 namespace BTD6CoopP2P.Patches;
 
 /// <summary>
-/// Automatic Harmony bridge for BTD6's `NKMultiConnection`.
+/// Harmony bridge hooking BTD6's `NKMultiGameInterface` on Unity's main thread.
 ///
-/// How Auto mode works (zero configuration):
-/// 1. When a Co-op lobby connects, we inspect `connection.PlayerNumber`:
-///    - PlayerNumber == 1 (the lobby creator who clicks Start) -> automatically starts as P2P Host.
-///    - PlayerNumber > 1  (players joining via lobby code) -> automatically starts as P2P Client.
-/// 2. Both sides automatically exchange their IP:Port candidates (LAN + Tailscale/ZeroTier + STUN public IP)
-///    over the NK lobby using a custom signal code ("P2PS") that is stripped before BTD6 reads ReceiveQueue.
-/// 3. Host and Clients perform simultaneous UDP hole punching and lock onto the fastest direct route.
-/// 4. Once connected, all gameplay packets are routed directly over P2P UDP, while NK control messages ("NKM")
-///    remain on the NK relay to keep the lobby session alive.
-/// 5. When the match ends (`Dispose`), the P2P session is automatically stopped and cleaned up.
+/// Why `NKMultiGameInterface` instead of `NKMultiConnection`:
+/// `NKMultiConnection.Send()` and `Receive()` run inside blocking background thread loops,
+/// whereas `NKMultiGameInterface.Update()`, `Send(Writable)`, and `Disconnect()` run on
+/// Unity's main thread.
+///
+/// Flow:
+/// 1. `Update()` Prefix binds the active interface, detects Host (`PeerID == 1`) vs Client (`PeerID > 1`),
+///    exchanges STUN + LAN endpoints via `"P2PS"` messages over the NK lobby, and strips `"P2PS"`
+///    messages from `relayConnection.ReceiveQueue` BEFORE BTD6 processes them.
+/// 2. `Update()` Postfix includes a magic-header safety net on `Received` so a `"P2PS"` packet can
+///    never leak into `LobbyConnection` even under a microsecond background-thread race.
+/// 3. `Send(Writable)` Prefix intercepts gameplay messages once P2P is connected, serializes `Writable`
+///    via `BinaryWriter`, and sends it directly over P2P UDP (skipping the NK relay).
+/// 4. Incoming P2P UDP game payloads are wrapped in `Il2CppSystem.IO.BinaryReader` and enqueued
+///    directly into `NKMultiGameInterface.Received`.
 /// </summary>
 public static class NKMultiBridge
 {
     private const string SignalCode = "P2PS";
+    private const uint SignalMagic = 0x53503250; // "P2PS" little-endian
 
     public static P2PTransport? Transport { get; set; }
     public static string HookStatus { get; private set; } = "Waiting for Co-op lobby";
     public static long InterceptedOutCount { get; private set; }
     public static long InjectedInCount { get; private set; }
-    public static int ActivePlayerNumber { get; private set; }
+    public static int ActivePeerId { get; private set; }
 
-    private static NKMultiConnection? _activeConnection;
-    private static string? _nkControlCode;
+    private static NKMultiGameInterface? _activeInterface;
     private static readonly Stopwatch _signalClock = Stopwatch.StartNew();
     private static long _lastSignalSentMs = -10_000;
 
-    private static string GetControlCode()
+    internal static void OnGameInterfaceUpdatePrefix(NKMultiGameInterface gameInterface)
     {
-        if (_nkControlCode != null)
-            return _nkControlCode;
+        EnsureInterfaceBound(gameInterface);
 
-        try
-        {
-            _nkControlCode = NKMultiMessage.CODE ?? "NKM";
-        }
-        catch
-        {
-            _nkControlCode = "NKM";
-        }
+        var conn = gameInterface.relayConnection;
+        if (conn == null)
+            return;
 
-        return _nkControlCode;
+        // 1. Strip any incoming "P2PS" signaling messages from ReceiveQueue BEFORE BTD6 processes them
+        FilterIncomingSignalsFromQueue(conn);
+
+        // 2. Periodically advertise our candidate endpoints over the NK lobby while in Auto mode
+        if ((P2PRole)Settings.Role == P2PRole.Auto && Transport != null && Transport.IsRunning)
+        {
+            MaybeSendSignaling(conn);
+        }
     }
 
-    internal static void OnConnectionSendPrefix(NKMultiConnection connection)
+    internal static void OnGameInterfaceUpdatePostfix(NKMultiGameInterface gameInterface)
     {
-        EnsureConnectionBound(connection);
-
-        if (Transport == null || !Transport.IsRunning)
+        // Safety net: if the background Receive thread enqueued a "P2PS" message in the microsecond
+        // between our Prefix and Update() reading ReceiveQueue, strip it from `Received` before
+        // LobbyConnection or game simulation reads it.
+        var received = gameInterface.Received;
+        if (received == null || received.Count == 0)
             return;
 
-        // Periodically broadcast our P2P candidate endpoints over the NK lobby
-        if ((P2PRole)Settings.Role == P2PRole.Auto)
+        var conn = gameInterface.relayConnection;
+        int count = received.Count;
+        var kept = new List<Il2CppSystem.IO.BinaryReader>(count);
+        bool strippedAny = false;
+
+        for (int i = 0; i < count; i++)
         {
-            MaybeSendSignaling(connection);
+            var reader = received.Dequeue();
+            if (reader == null) continue;
+
+            if (TryConsumeSignalFromBinaryReader(reader, conn))
+            {
+                strippedAny = true;
+            }
+            else
+            {
+                kept.Add(reader);
+            }
         }
 
-        if (!Settings.InterceptNKTraffic || !Transport.IsConnected)
-            return;
-
-        var sendQueue = connection.SendQueue;
-        if (sendQueue == null || sendQueue.Count == 0)
-            return;
-
-        var controlCode = GetControlCode();
-        var keepForRelay = new List<Message>();
-
-        while (sendQueue.Count > 0)
+        foreach (var r in kept)
         {
-            var msg = sendQueue.Dequeue();
-            if (msg == null) continue;
+            received.Enqueue(r);
+        }
 
-            var code = msg.code ?? "";
-            if (string.Equals(code, controlCode, StringComparison.Ordinal) ||
-                string.Equals(code, SignalCode, StringComparison.Ordinal))
-            {
-                // Keep NK control messages and our P2P signaling messages on the NK relay
-                keepForRelay.Add(msg);
-                continue;
-            }
+        if (strippedAny && Settings.VerbosePacketLogging)
+        {
+            MelonLogger.Msg("[P2P] Caught and filtered P2PS signal in Update Postfix safety net.");
+        }
+    }
 
-            // Route gameplay packet directly over P2P!
-            var serialized = SerializeMessage(code, msg.bytes);
-            Transport.SendGamePayload(serialized);
+    internal static bool OnGameInterfaceSendPrefix(NKMultiGameInterface gameInterface, Writable content)
+    {
+        EnsureInterfaceBound(gameInterface);
+
+        if (!Settings.InterceptNKTraffic || Transport == null || !Transport.IsConnected || content == null)
+            return true; // Fall back to NK relay when P2P is not connected
+
+        Il2CppSystem.IO.MemoryStream? ms = null;
+        Il2CppSystem.IO.BinaryWriter? writer = null;
+        try
+        {
+            ms = new Il2CppSystem.IO.MemoryStream();
+            writer = new Il2CppSystem.IO.BinaryWriter(ms);
+            content.WriteTo(writer);
+            writer.Flush();
+
+            Il2CppStructArray<byte> il2cppBytes = ms.ToArray();
+            if (il2cppBytes == null || il2cppBytes.Length == 0)
+                return true;
+
+            byte[] managed = il2cppBytes;
+            Transport.SendGamePayload(managed);
             InterceptedOutCount++;
 
             if (Settings.VerbosePacketLogging)
             {
-                MelonLogger.Msg($"[P2P -> OUT] code='{code}', bytes={msg.bytes?.Length ?? 0}");
+                MelonLogger.Msg($"[P2P -> OUT] {managed.Length} bytes");
             }
+
+            HookStatus = $"P2P active (OUT:{InterceptedOutCount} IN:{InjectedInCount})";
+            return false; // Skip NK relay!
         }
-
-        foreach (var relayMsg in keepForRelay)
+        catch (Exception ex)
         {
-            sendQueue.Enqueue(relayMsg);
+            MelonLogger.Warning($"[P2P -> OUT] Serialization error, falling back to NK relay: {ex.Message}");
+            return true;
         }
-
-        HookStatus = $"P2P active (OUT:{InterceptedOutCount} IN:{InjectedInCount})";
-    }
-
-    internal static void OnConnectionReceivePostfix(NKMultiConnection connection)
-    {
-        EnsureConnectionBound(connection);
-
-        var recvQueue = connection.ReceiveQueue;
-        if (recvQueue == null || recvQueue.Count == 0)
-            return;
-
-        // Strip any "P2PS" signaling messages before BTD6 consumes ReceiveQueue
-        int count = recvQueue.Count;
-        bool foundSignal = false;
-        var filtered = new List<Message>(count);
-
-        for (int i = 0; i < count; i++)
+        finally
         {
-            var msg = recvQueue.Dequeue();
-            if (msg == null) continue;
-
-            if (string.Equals(msg.code, SignalCode, StringComparison.Ordinal))
-            {
-                foundSignal = true;
-                HandleIncomingSignal(connection, msg.bytes);
-            }
-            else
-            {
-                filtered.Add(msg);
-            }
-        }
-
-        foreach (var keep in filtered)
-        {
-            recvQueue.Enqueue(keep);
-        }
-
-        if (foundSignal && Settings.VerbosePacketLogging)
-        {
-            MelonLogger.Msg("[P2P] Processed and filtered P2PS signaling message from lobby.");
+            writer?.Close();
+            ms?.Close();
         }
     }
 
-    internal static void OnConnectionDisposed(NKMultiConnection connection)
+    internal static void OnGameInterfaceDisconnect(NKMultiGameInterface gameInterface)
     {
-        if (!ReferenceEquals(_activeConnection, connection))
+        if (!ReferenceEquals(_activeInterface, gameInterface))
             return;
 
-        _activeConnection = null;
-        ActivePlayerNumber = 0;
+        _activeInterface = null;
+        ActivePeerId = 0;
         InterceptedOutCount = 0;
         InjectedInCount = 0;
         HookStatus = "Waiting for Co-op lobby";
 
         if ((P2PRole)Settings.Role == P2PRole.Auto && Transport != null && Transport.IsRunning)
         {
-            MelonLogger.Msg("[P2P] Co-op ended — stopping automatic P2P session.");
+            MelonLogger.Msg("[P2P] Co-op disconnected — stopping automatic P2P session.");
             Transport.Stop();
         }
     }
 
-    private static void EnsureConnectionBound(NKMultiConnection connection)
+    /// <summary>
+    /// Called on Unity's main thread from OnUpdate() when a complete Reliable-Ordered gameplay
+    /// packet arrives over P2P UDP.
+    /// </summary>
+    public static void HandleIncomingP2PPayload(IncomingPayload packet)
     {
-        if (ReferenceEquals(_activeConnection, connection))
+        if (_activeInterface == null || packet.Payload.Length == 0)
             return;
 
-        _activeConnection = connection;
-        ActivePlayerNumber = connection.PlayerNumber;
+        try
+        {
+            var il2cppBytes = new Il2CppStructArray<byte>(packet.Payload);
+            var ms = new Il2CppSystem.IO.MemoryStream(il2cppBytes);
+            var reader = new Il2CppSystem.IO.BinaryReader(ms);
+            _activeInterface.Received.Enqueue(reader);
+            InjectedInCount++;
+
+            if (Settings.VerbosePacketLogging)
+            {
+                MelonLogger.Msg($"[P2P <- IN] Injected {packet.Payload.Length} bytes from {packet.Sender}");
+            }
+
+            HookStatus = $"P2P active (OUT:{InterceptedOutCount} IN:{InjectedInCount})";
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Error($"[P2P <- IN] Failed to inject payload into Received queue: {ex.Message}");
+        }
+    }
+
+    private static void EnsureInterfaceBound(NKMultiGameInterface gameInterface)
+    {
+        if (ReferenceEquals(_activeInterface, gameInterface))
+            return;
+
+        _activeInterface = gameInterface;
+        ActivePeerId = gameInterface.PeerID;
         InterceptedOutCount = 0;
         InjectedInCount = 0;
         _lastSignalSentMs = -10_000;
@@ -185,7 +208,7 @@ public static class NKMultiBridge
 
         try
         {
-            if (ActivePlayerNumber == 1)
+            if (ActivePeerId == 1)
             {
                 MelonLogger.Msg("[P2P Auto] You are Player 1 (Host) -> starting P2P Host automatically!");
                 Transport.StartHost(Settings.Port);
@@ -193,7 +216,7 @@ public static class NKMultiBridge
             }
             else
             {
-                MelonLogger.Msg($"[P2P Auto] You are Player {ActivePlayerNumber} (Client) -> connecting to Host via lobby!");
+                MelonLogger.Msg($"[P2P Auto] You are Player {ActivePeerId} (Client) -> connecting to Host via lobby!");
                 Transport.StartClient();
                 HookStatus = "Auto-Client (searching for Host...)";
             }
@@ -205,7 +228,71 @@ public static class NKMultiBridge
         }
     }
 
-    private static void MaybeSendSignaling(NKMultiConnection connection)
+    private static void FilterIncomingSignalsFromQueue(NKMultiConnection conn)
+    {
+        var recvQueue = conn.ReceiveQueue;
+        if (recvQueue == null || recvQueue.Count == 0)
+            return;
+
+        int count = recvQueue.Count;
+        var filtered = new List<Message>(count);
+
+        for (int i = 0; i < count; i++)
+        {
+            var msg = recvQueue.Dequeue();
+            if (msg == null) continue;
+
+            if (string.Equals(msg.code, SignalCode, StringComparison.Ordinal))
+            {
+                if (msg.bytes != null && msg.bytes.Length > 0)
+                {
+                    byte[] managed = msg.bytes;
+                    HandleIncomingSignalBytes(conn, managed);
+                }
+            }
+            else
+            {
+                filtered.Add(msg);
+            }
+        }
+
+        foreach (var keep in filtered)
+        {
+            recvQueue.Enqueue(keep);
+        }
+    }
+
+    private static bool TryConsumeSignalFromBinaryReader(Il2CppSystem.IO.BinaryReader reader, NKMultiConnection? conn)
+    {
+        var stream = reader.BaseStream;
+        if (stream == null || !stream.CanSeek)
+            return false;
+
+        long startPos = stream.Position;
+        if (stream.Length - startPos < 7)
+            return false;
+
+        uint magic = reader.ReadUInt32();
+        if (magic != SignalMagic)
+        {
+            stream.Position = startPos;
+            return false;
+        }
+
+        // It IS a P2PS signal packet — read the rest and consume it so BTD6 never sees it!
+        stream.Position = startPos;
+        int len = (int)(stream.Length - startPos);
+        Il2CppStructArray<byte> il2cppBytes = reader.ReadBytes(len);
+        if (conn != null && il2cppBytes != null && il2cppBytes.Length > 0)
+        {
+            byte[] managed = il2cppBytes;
+            HandleIncomingSignalBytes(conn, managed);
+        }
+
+        return true;
+    }
+
+    private static void MaybeSendSignaling(NKMultiConnection conn)
     {
         if (Transport == null || !Transport.IsRunning) return;
 
@@ -217,10 +304,10 @@ public static class NKMultiBridge
         if (now - _lastSignalSentMs < intervalMs)
             return;
 
-        SendSignalingNow(connection);
+        SendSignalingNow(conn);
     }
 
-    private static void SendSignalingNow(NKMultiConnection connection)
+    private static void SendSignalingNow(NKMultiConnection conn)
     {
         if (Transport == null || !Transport.IsRunning) return;
 
@@ -228,94 +315,61 @@ public static class NKMultiBridge
         if (candidates.Count == 0) return;
 
         _lastSignalSentMs = _signalClock.ElapsedMilliseconds;
-        var payload = SerializeSignal(ActivePlayerNumber, Transport.ActiveRole == P2PRole.Host, candidates);
+        var payload = SerializeSignal(ActivePeerId, Transport.ActiveRole == P2PRole.Host, candidates);
         var msg = new Message(SignalCode, new Il2CppStructArray<byte>(payload));
-        connection.SendQueue.Enqueue(msg);
+        conn.SendQueue.Enqueue(msg);
 
         if (Settings.VerbosePacketLogging)
         {
-            MelonLogger.Msg($"[P2P Signal ->] Advertised {candidates.Count} candidate(s) as Player {ActivePlayerNumber}.");
+            MelonLogger.Msg($"[P2P Signal ->] Advertised {candidates.Count} candidate(s) as Player {ActivePeerId}.");
         }
     }
 
-    private static void HandleIncomingSignal(NKMultiConnection connection, Il2CppStructArray<byte>? rawBytes)
+    private static void HandleIncomingSignalBytes(NKMultiConnection conn, byte[] managed)
     {
-        if (Transport == null || !Transport.IsRunning || rawBytes == null || rawBytes.Length == 0)
+        if (Transport == null || !Transport.IsRunning)
             return;
 
-        byte[] managed = rawBytes;
-        if (!TryDeserializeSignal(managed, out int senderPlayerNum, out bool senderIsHost, out var candidates))
+        if (!TryDeserializeSignal(managed, out int senderPeerId, out bool senderIsHost, out var candidates))
             return;
 
         // Ignore our own echoed signals
-        if (senderPlayerNum == ActivePlayerNumber)
+        if (senderPeerId == ActivePeerId)
             return;
 
         if (Settings.VerbosePacketLogging)
         {
-            MelonLogger.Msg($"[P2P Signal <-] Received {candidates.Count} candidate(s) from Player {senderPlayerNum} (Host={senderIsHost}).");
+            MelonLogger.Msg($"[P2P Signal <-] Received {candidates.Count} candidate(s) from Player {senderPeerId} (Host={senderIsHost}).");
         }
 
         if (Transport.ActiveRole == P2PRole.Client && senderIsHost)
         {
             Transport.AddRemoteCandidates(candidates);
-            // Reply immediately with our candidates so Host can perform simultaneous UDP hole punching
-            SendSignalingNow(connection);
+            SendSignalingNow(conn);
         }
         else if (Transport.ActiveRole == P2PRole.Host && !senderIsHost)
         {
             Transport.AddRemoteCandidates(candidates);
-            // Reply immediately with our candidates to the newly joined client
-            SendSignalingNow(connection);
-        }
-    }
-
-    public static void HandleIncomingP2PPayload(IncomingPayload packet)
-    {
-        if (_activeConnection == null)
-            return;
-
-        if (!TryDeserializeMessage(packet.Payload, out var code, out var body))
-        {
-            MelonLogger.Warning($"[P2P <- IN] Invalid packet format ({packet.Payload.Length} bytes).");
-            return;
-        }
-
-        try
-        {
-            var il2cppBytes = new Il2CppStructArray<byte>(body);
-            var msg = new Message(code, il2cppBytes);
-            _activeConnection.ReceiveQueue.Enqueue(msg);
-            InjectedInCount++;
-
-            if (Settings.VerbosePacketLogging)
-            {
-                MelonLogger.Msg($"[P2P <- IN] Injected code='{code}', bytes={body.Length} from {packet.Sender}");
-            }
-
-            HookStatus = $"P2P active (OUT:{InterceptedOutCount} IN:{InjectedInCount})";
-        }
-        catch (Exception ex)
-        {
-            MelonLogger.Error($"[P2P <- IN] Failed to inject into ReceiveQueue: {ex.Message}");
+            SendSignalingNow(conn);
         }
     }
 
     /// <summary>
-    /// Signal format: [1 byte playerNum] [1 byte isHost] [1 byte count] + count * ([4 bytes IPv4] [2 bytes port])
+    /// Signal format: [4 bytes Magic "P2PS"] [1 byte peerId] [1 byte isHost] [1 byte count] + count * ([4 bytes IPv4] [2 bytes port])
     /// </summary>
-    private static byte[] SerializeSignal(int playerNum, bool isHost, List<IPEndPoint> candidates)
+    private static byte[] SerializeSignal(int peerId, bool isHost, List<IPEndPoint> candidates)
     {
         int count = Math.Min(candidates.Count, 12);
-        var buf = new byte[3 + count * 6];
-        buf[0] = (byte)Math.Clamp(playerNum, 0, 255);
-        buf[1] = (byte)(isHost ? 1 : 0);
-        buf[2] = (byte)count;
+        var buf = new byte[7 + count * 6];
+        BitConverter.TryWriteBytes(buf.AsSpan(0, 4), SignalMagic);
+        buf[4] = (byte)Math.Clamp(peerId, 0, 255);
+        buf[5] = (byte)(isHost ? 1 : 0);
+        buf[6] = (byte)count;
 
         for (int i = 0; i < count; i++)
         {
             var ipBytes = candidates[i].Address.GetAddressBytes();
-            int off = 3 + i * 6;
+            int off = 7 + i * 6;
             Buffer.BlockCopy(ipBytes, 0, buf, off, 4);
             BitConverter.TryWriteBytes(buf.AsSpan(off + 4, 2), (ushort)candidates[i].Port);
         }
@@ -323,22 +377,24 @@ public static class NKMultiBridge
         return buf;
     }
 
-    private static bool TryDeserializeSignal(byte[] data, out int playerNum, out bool isHost, out List<IPEndPoint> candidates)
+    private static bool TryDeserializeSignal(byte[] data, out int peerId, out bool isHost, out List<IPEndPoint> candidates)
     {
-        playerNum = 0;
+        peerId = 0;
         isHost = false;
         candidates = new List<IPEndPoint>();
 
-        if (data.Length < 3) return false;
-        playerNum = data[0];
-        isHost = data[1] != 0;
-        int count = data[2];
+        if (data.Length < 7) return false;
+        if (BitConverter.ToUInt32(data, 0) != SignalMagic) return false;
 
-        if (data.Length < 3 + count * 6) return false;
+        peerId = data[4];
+        isHost = data[5] != 0;
+        int count = data[6];
+
+        if (data.Length < 7 + count * 6) return false;
 
         for (int i = 0; i < count; i++)
         {
-            int off = 3 + i * 6;
+            int off = 7 + i * 6;
             var ip = new IPAddress(data.AsSpan(off, 4));
             int port = BitConverter.ToUInt16(data, off + 4);
             if (port > 0)
@@ -349,72 +405,40 @@ public static class NKMultiBridge
 
         return candidates.Count > 0;
     }
-
-    private static byte[] SerializeMessage(string code, Il2CppStructArray<byte>? il2cppBytes)
-    {
-        var codeBytes = Encoding.UTF8.GetBytes(code);
-        var bodyLen = il2cppBytes?.Length ?? 0;
-        var result = new byte[2 + codeBytes.Length + bodyLen];
-
-        BitConverter.TryWriteBytes(result.AsSpan(0, 2), (ushort)codeBytes.Length);
-        Buffer.BlockCopy(codeBytes, 0, result, 2, codeBytes.Length);
-
-        if (il2cppBytes != null && bodyLen > 0)
-        {
-            byte[] managed = il2cppBytes;
-            Buffer.BlockCopy(managed, 0, result, 2 + codeBytes.Length, bodyLen);
-        }
-
-        return result;
-    }
-
-    private static bool TryDeserializeMessage(byte[] data, out string code, out byte[] body)
-    {
-        code = string.Empty;
-        body = Array.Empty<byte>();
-
-        if (data.Length < 2) return false;
-        var codeLen = BitConverter.ToUInt16(data, 0);
-        if (data.Length < 2 + codeLen) return false;
-
-        code = Encoding.UTF8.GetString(data, 2, codeLen);
-        var bodyLen = data.Length - 2 - codeLen;
-        if (bodyLen > 0)
-        {
-            body = new byte[bodyLen];
-            Buffer.BlockCopy(data, 2 + codeLen, body, 0, bodyLen);
-        }
-
-        return true;
-    }
 }
 
-[HarmonyPatch(typeof(NKMultiConnection), nameof(NKMultiConnection.Send))]
-internal static class NKMultiConnectionSendPatch
+[HarmonyPatch(typeof(NKMultiGameInterface), nameof(NKMultiGameInterface.Update))]
+internal static class NKMultiGameInterfaceUpdatePatch
 {
     [HarmonyPrefix]
-    private static void Prefix(NKMultiConnection __instance)
+    private static void Prefix(NKMultiGameInterface __instance)
     {
-        NKMultiBridge.OnConnectionSendPrefix(__instance);
+        NKMultiBridge.OnGameInterfaceUpdatePrefix(__instance);
     }
-}
 
-[HarmonyPatch(typeof(NKMultiConnection), nameof(NKMultiConnection.Receive))]
-internal static class NKMultiConnectionReceivePatch
-{
     [HarmonyPostfix]
-    private static void Postfix(NKMultiConnection __instance)
+    private static void Postfix(NKMultiGameInterface __instance)
     {
-        NKMultiBridge.OnConnectionReceivePostfix(__instance);
+        NKMultiBridge.OnGameInterfaceUpdatePostfix(__instance);
     }
 }
 
-[HarmonyPatch(typeof(NKMultiConnection), nameof(NKMultiConnection.Dispose))]
-internal static class NKMultiConnectionDisposePatch
+[HarmonyPatch(typeof(NKMultiGameInterface), nameof(NKMultiGameInterface.Send))]
+internal static class NKMultiGameInterfaceSendPatch
 {
     [HarmonyPrefix]
-    private static void Prefix(NKMultiConnection __instance)
+    private static bool Prefix(NKMultiGameInterface __instance, Writable content)
     {
-        NKMultiBridge.OnConnectionDisposed(__instance);
+        return NKMultiBridge.OnGameInterfaceSendPrefix(__instance, content);
+    }
+}
+
+[HarmonyPatch(typeof(NKMultiGameInterface), nameof(NKMultiGameInterface.Disconnect))]
+internal static class NKMultiGameInterfaceDisconnectPatch
+{
+    [HarmonyPrefix]
+    private static void Prefix(NKMultiGameInterface __instance)
+    {
+        NKMultiBridge.OnGameInterfaceDisconnect(__instance);
     }
 }
