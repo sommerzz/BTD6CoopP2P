@@ -35,7 +35,7 @@ public sealed class P2PTransport : IDisposable
 {
     private const uint MagicHeader = 0x42544436; // "BTD6"
     private const int MaxFragmentPayloadBytes = 1100;
-    private const long RetransmitIntervalMs = 45;
+    private const long RetransmitIntervalMs = 75;
     private const long PeerTimeoutMs = 15_000;
 
     private UdpClient? _udp;
@@ -393,12 +393,7 @@ public sealed class P2PTransport : IDisposable
 
             case P2PPacketType.Ping:
             {
-                if (buffer.Length >= 13)
-                {
-                    var ts = new byte[8];
-                    Buffer.BlockCopy(buffer, 5, ts, 0, 8);
-                    SendControl(sender, P2PPacketType.Pong, ts);
-                }
+                // Already answered immediately on the UDP receive thread for accurate RTT
                 break;
             }
 
@@ -407,10 +402,11 @@ public sealed class P2PTransport : IDisposable
                 if (buffer.Length >= 13)
                 {
                     var sentTime = BitConverter.ToInt64(buffer, 5);
-                    LastPingMs = Math.Max(0, now - sentTime);
+                    double sample = Math.Max(1.0, now - sentTime);
+                    LastPingMs = LastPingMs < 0 ? sample : (LastPingMs * 0.7 + sample * 0.3);
                     if (Settings.VerbosePacketLogging)
                     {
-                        MelonLogger.Msg($"[P2P] RTT to {sender}: {LastPingMs:F0} ms");
+                        MelonLogger.Msg($"[P2P] RTT to {sender}: {sample:F0} ms (avg: {LastPingMs:F0} ms)");
                     }
                 }
                 break;
@@ -444,7 +440,7 @@ public sealed class P2PTransport : IDisposable
                 var fragIndex = BitConverter.ToUInt16(buffer, 13);
                 var fragCount = BitConverter.ToUInt16(buffer, 15);
 
-                SendControl(sender, P2PPacketType.Ack, BitConverter.GetBytes(seq));
+                // ACK is already sent immediately on the UDP receive thread
 
                 if (seq < peer.NextExpectedSeq || peer.ReceiveBuffer.ContainsKey(seq))
                     return;
@@ -655,7 +651,33 @@ public sealed class P2PTransport : IDisposable
                 try
                 {
                     var result = await udp.ReceiveAsync(token);
-                    _rawInbox.Enqueue((result.RemoteEndPoint, result.Buffer));
+                    var buf = result.Buffer;
+                    var remote = result.RemoteEndPoint;
+
+                    // Reply to Ping and ACK ReliableFragment immediately on the background thread
+                    // so Unity frame hitches never inflate RTT or trigger spurious retransmissions.
+                    if (buf.Length >= 5 && BitConverter.ToUInt32(buf, 0) == MagicHeader)
+                    {
+                        var pktType = (P2PPacketType)buf[4];
+                        if (pktType == P2PPacketType.Ping && buf.Length >= 13)
+                        {
+                            var pong = new byte[13];
+                            BitConverter.TryWriteBytes(pong.AsSpan(0, 4), MagicHeader);
+                            pong[4] = (byte)P2PPacketType.Pong;
+                            Buffer.BlockCopy(buf, 5, pong, 5, 8);
+                            try { udp.Send(pong, pong.Length, remote); } catch { }
+                        }
+                        else if (pktType == P2PPacketType.ReliableFragment && buf.Length >= 9)
+                        {
+                            var ack = new byte[9];
+                            BitConverter.TryWriteBytes(ack.AsSpan(0, 4), MagicHeader);
+                            ack[4] = (byte)P2PPacketType.Ack;
+                            Buffer.BlockCopy(buf, 5, ack, 5, 4);
+                            try { udp.Send(ack, ack.Length, remote); } catch { }
+                        }
+                    }
+
+                    _rawInbox.Enqueue((remote, buf));
                 }
                 catch (OperationCanceledException)
                 {

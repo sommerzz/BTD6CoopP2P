@@ -5,11 +5,11 @@ using MelonLoader;
 namespace BTD6CoopP2P.Patches;
 
 /// <summary>
-/// Reduces BTD6 Co-op's artificial lockstep input delay when connected over direct P2P.
+/// Safely reduces BTD6 Co-op's lockstep input delay when connected over direct P2P.
 ///
-/// Uses `void` Harmony patches on `NetworkedUnityToSimulation.Update()` (both Prefix & Postfix)
-/// and `NetworkedUnityToSimulation.LocalPlayerAction()` (Prefix) to clamp the `InputDelay` field
-/// directly — 100% safe on both Windows x64 and macOS ARM64 (no struct-returning or tiny getter detours).
+/// Important: `InputDelay` must ALWAYS remain comfortably above `2 * RTT + frame jitter`
+/// (~80ms minimum = ~5 simulation steps) so lockstep never starves for peer signoffs
+/// (which causes bloon stuttering and desyncs).
 /// </summary>
 internal static class LockstepLatencyHelper
 {
@@ -23,18 +23,18 @@ internal static class LockstepLatencyHelper
     {
         var transport = NKMultiBridge.Transport;
         if (transport == null || transport.LastPingMs < 0)
-            return 20.0; // Conservative fallback until first Pong arrives
+            return 30.0; // Conservative fallback until first Pong arrives
 
         return Math.Max(1.0, transport.LastPingMs);
     }
 
     /// <summary>
-    /// Target input delay in seconds: 1.5x RTT + 18ms safety margin, clamped to [25ms, 250ms].
-    /// On a 2ms LAN link this is ~25ms (~2 simulation steps) instead of 200-400ms (12-24 steps).
+    /// Safe target input delay in seconds: 2.2x RTT + 55ms frame/signoff cushion, clamped to [80ms, 800ms].
+    /// Never clamps below actual RTT so bloons stay completely smooth without lockstep stalls.
     /// </summary>
     public static double GetTargetInputDelaySeconds()
     {
-        double targetMs = Math.Clamp(GetMeasuredPingMs() * 1.5 + 18.0, 25.0, 250.0);
+        double targetMs = Math.Clamp(GetMeasuredPingMs() * 2.2 + 55.0, 80.0, 800.0);
         return targetMs / 1000.0;
     }
 
@@ -46,6 +46,7 @@ internal static class LockstepLatencyHelper
         double current = instance.InputDelay;
         double target = GetTargetInputDelaySeconds();
 
+        // Only lower InputDelay when BTD6's relay-based delay is significantly higher than our safe P2P target
         if (current > target)
         {
             instance.InputDelay = target;
@@ -62,24 +63,8 @@ internal static class LockstepLatencyHelper
 [HarmonyPatch(typeof(NetworkedUnityToSimulation), nameof(NetworkedUnityToSimulation.Update))]
 internal static class NetworkedUpdateLatencyPatch
 {
-    [HarmonyPrefix]
-    private static void Prefix(NetworkedUnityToSimulation __instance)
-    {
-        LockstepLatencyHelper.ClampInputDelay(__instance);
-    }
-
     [HarmonyPostfix]
     private static void Postfix(NetworkedUnityToSimulation __instance)
-    {
-        LockstepLatencyHelper.ClampInputDelay(__instance);
-    }
-}
-
-[HarmonyPatch(typeof(NetworkedUnityToSimulation), nameof(NetworkedUnityToSimulation.LocalPlayerAction))]
-internal static class NetworkedLocalPlayerActionPatch
-{
-    [HarmonyPrefix]
-    private static void Prefix(NetworkedUnityToSimulation __instance)
     {
         LockstepLatencyHelper.ClampInputDelay(__instance);
     }
