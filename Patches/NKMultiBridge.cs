@@ -11,21 +11,11 @@ namespace BTD6CoopP2P.Patches;
 /// <summary>
 /// Harmony bridge hooking BTD6's `NKMultiGameInterface` on Unity's main thread.
 ///
-/// Why `NKMultiGameInterface` instead of `NKMultiConnection`:
-/// `NKMultiConnection.Send()` and `Receive()` run inside blocking background thread loops,
-/// whereas `NKMultiGameInterface.Update()`, `Send(Writable)`, and `Disconnect()` run on
-/// Unity's main thread.
-///
-/// Flow:
-/// 1. `Update()` Prefix binds the active interface, detects Host (`PeerID == 1`) vs Client (`PeerID > 1`),
-///    exchanges STUN + LAN endpoints via `"P2PS"` messages over the NK lobby, and strips `"P2PS"`
-///    messages from `relayConnection.ReceiveQueue` BEFORE BTD6 processes them.
-/// 2. `Update()` Postfix includes a magic-header safety net on `Received` so a `"P2PS"` packet can
-///    never leak into `LobbyConnection` even under a microsecond background-thread race.
-/// 3. `Send(Writable)` Prefix intercepts gameplay messages once P2P is connected, serializes `Writable`
-///    via `BinaryWriter`, and sends it directly over P2P UDP (skipping the NK relay).
-/// 4. Incoming P2P UDP game payloads are wrapped in `Il2CppSystem.IO.BinaryReader` and enqueued
-///    directly into `NKMultiGameInterface.Received`.
+/// v0.2.0 LAN Turbo optimizations:
+/// - Drains incoming P2P UDP packets directly inside `NKMultiGameInterface.Update()` Prefix
+///   so incoming packets are processed on the exact same frame (eliminates up to 16.7ms latency).
+/// - Suppresses unnecessary NK relay latency probes (`NextLatencyCheckAtElapsedTime`) while
+///   connected in LAN Turbo Mode so NK relay spikes never degrade local Co-op.
 /// </summary>
 public static class NKMultiBridge
 {
@@ -46,14 +36,36 @@ public static class NKMultiBridge
     {
         EnsureInterfaceBound(gameInterface);
 
+        // 1. Drain incoming P2P UDP packets RIGHT NOW on the exact frame NKMultiGameInterface consumes them!
+        if (Transport != null && Transport.IsRunning)
+        {
+            Transport.PollMainThread(HandleIncomingP2PPayload);
+        }
+
+        // 2. In LAN Turbo Mode, bypass unnecessary NK relay latency measurement probes so
+        //    slow NK relay spikes never trigger lag warnings or inflate lockstep InputDelay.
+        if (Settings.LanTurboMode && Transport is { IsConnected: true, IsLanConnection: true })
+        {
+            try
+            {
+                double elapsed = NKMultiGameInterface.ElapsedTime.TotalSeconds;
+                var farFuture = Il2CppSystem.TimeSpan.FromSeconds(elapsed + 60.0);
+                if (gameInterface.NextLatencyCheckAtElapsedTime.TotalSeconds < elapsed + 30.0)
+                {
+                    gameInterface.NextLatencyCheckAtElapsedTime = farFuture;
+                }
+            }
+            catch { }
+        }
+
         var conn = gameInterface.relayConnection;
         if (conn == null)
             return;
 
-        // 1. Strip any incoming "P2PS" signaling messages from ReceiveQueue BEFORE BTD6 processes them
+        // 3. Strip any incoming "P2PS" signaling messages from ReceiveQueue BEFORE BTD6 processes them
         FilterIncomingSignalsFromQueue(conn);
 
-        // 2. Periodically advertise our candidate endpoints over the NK lobby while in Auto mode
+        // 4. Periodically advertise our candidate endpoints over the NK lobby while in Auto mode
         if ((P2PRole)Settings.Role == P2PRole.Auto && Transport != null && Transport.IsRunning)
         {
             MaybeSendSignaling(conn);
@@ -62,9 +74,6 @@ public static class NKMultiBridge
 
     internal static void OnGameInterfaceUpdatePostfix(NKMultiGameInterface gameInterface)
     {
-        // Safety net: if the background Receive thread enqueued a "P2PS" message in the microsecond
-        // between our Prefix and Update() reading ReceiveQueue, strip it from `Received` before
-        // LobbyConnection or game simulation reads it.
         var received = gameInterface.Received;
         if (received == null || received.Count == 0)
             return;
@@ -105,7 +114,7 @@ public static class NKMultiBridge
         EnsureInterfaceBound(gameInterface);
 
         if (!Settings.InterceptNKTraffic || Transport == null || !Transport.IsConnected || content == null)
-            return true; // Fall back to NK relay when P2P is not connected
+            return true;
 
         Il2CppSystem.IO.MemoryStream? ms = null;
         Il2CppSystem.IO.BinaryWriter? writer = null;
@@ -162,10 +171,6 @@ public static class NKMultiBridge
         }
     }
 
-    /// <summary>
-    /// Called on Unity's main thread from OnUpdate() when a complete Reliable-Ordered gameplay
-    /// packet arrives over P2P UDP.
-    /// </summary>
     public static void HandleIncomingP2PPayload(IncomingPayload packet)
     {
         if (_activeInterface == null || packet.Payload.Length == 0)
@@ -216,7 +221,7 @@ public static class NKMultiBridge
             }
             else
             {
-                MelonLogger.Msg($"[P2P Auto] You are Player {ActivePeerId} (Client) -> connecting to Host via lobby!");
+                MelonLogger.Msg($"[P2P Auto] You are Player {ActivePeerId} (Client) -> connecting to Host via LAN/lobby!");
                 Transport.StartClient();
                 HookStatus = "Auto-Client (searching for Host...)";
             }
@@ -279,7 +284,6 @@ public static class NKMultiBridge
             return false;
         }
 
-        // It IS a P2PS signal packet — read the rest and consume it so BTD6 never sees it!
         stream.Position = startPos;
         int len = (int)(stream.Length - startPos);
         Il2CppStructArray<byte> il2cppBytes = reader.ReadBytes(len);
@@ -298,8 +302,8 @@ public static class NKMultiBridge
 
         var now = _signalClock.ElapsedMilliseconds;
         long intervalMs = Transport.ActiveRole == P2PRole.Host
-            ? (Transport.ConnectedPeerCount > 0 ? 5000 : 2000)
-            : (Transport.IsConnected ? 15_000 : 2000);
+            ? (Transport.ConnectedPeerCount > 0 ? 5000 : 1500)
+            : (Transport.IsConnected ? 15_000 : 1500);
 
         if (now - _lastSignalSentMs < intervalMs)
             return;
@@ -333,7 +337,6 @@ public static class NKMultiBridge
         if (!TryDeserializeSignal(managed, out int senderPeerId, out bool senderIsHost, out var candidates))
             return;
 
-        // Ignore our own echoed signals
         if (senderPeerId == ActivePeerId)
             return;
 
@@ -354,9 +357,6 @@ public static class NKMultiBridge
         }
     }
 
-    /// <summary>
-    /// Signal format: [4 bytes Magic "P2PS"] [1 byte peerId] [1 byte isHost] [1 byte count] + count * ([4 bytes IPv4] [2 bytes port])
-    /// </summary>
     private static byte[] SerializeSignal(int peerId, bool isHost, List<IPEndPoint> candidates)
     {
         int count = Math.Min(candidates.Count, 12);

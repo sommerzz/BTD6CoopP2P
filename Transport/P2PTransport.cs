@@ -26,16 +26,17 @@ public readonly record struct IncomingPayload(
 
 /// <summary>
 /// Zero-dependency Reliable-Ordered UDP transport layer for BTD6 Co-op featuring:
-/// - Automatic STUN public endpoint discovery and simultaneous UDP hole punching
+/// - Instant background-thread Ping/Pong and ACK replies (immune to Unity frame hitches)
+/// - Automatic LAN detection, LAN broadcast discovery, and optional STUN bypass
 /// - Guaranteed in-order delivery (sequence numbers, ACKs, automatic retransmission)
 /// - Automatic fragmentation and reassembly for large sync packets (> 1100 bytes)
-/// - Star-topology relay through Host for 2-4 players
+/// - Detailed RTT/jitter telemetry for the toggleable stats HUD
 /// </summary>
 public sealed class P2PTransport : IDisposable
 {
     private const uint MagicHeader = 0x42544436; // "BTD6"
     private const int MaxFragmentPayloadBytes = 1100;
-    private const long RetransmitIntervalMs = 75;
+    private const long RetransmitIntervalMs = 60;
     private const long PeerTimeoutMs = 15_000;
 
     private UdpClient? _udp;
@@ -49,21 +50,73 @@ public sealed class P2PTransport : IDisposable
     private IPEndPoint? _hostEndPoint;
     private bool _clientConnected;
     private long _lastPunchAttemptMs;
+    private int _preferredBroadcastPort = 27066;
 
     public P2PRole ActiveRole { get; private set; } = P2PRole.Disabled;
     public bool IsRunning => _udp != null;
     public bool IsConnected => ActiveRole == P2PRole.Host ? _peers.Count > 0 : _clientConnected;
     public int LocalPort { get; private set; }
     public IPEndPoint? PublicEndPoint { get; private set; }
-    public double LastPingMs { get; private set; } = -1;
+
+    // Live Ping / Jitter telemetry
+    public double LastPingMs { get; private set; } = -1;       // EMA smoothed RTT
+    public double LatestPingSampleMs { get; private set; } = -1;
+    public double MinPingMs { get; private set; } = -1;
+    public double MaxPingMs { get; private set; } = -1;
+    public double JitterMs { get; private set; }
+
     public int ConnectedPeerCount => _peers.Count;
     public long PacketsSent { get; private set; }
     public long PacketsReceived { get; private set; }
     public long Retransmissions { get; private set; }
 
+    public IPEndPoint? PrimaryPeerEndPoint
+    {
+        get
+        {
+            if (ActiveRole == P2PRole.Client)
+                return _hostEndPoint;
+
+            foreach (var p in _peers.Values)
+                return p.EndPoint;
+            return null;
+        }
+    }
+
+    public bool IsLanConnection
+    {
+        get
+        {
+            if (!IsConnected) return false;
+            if (ActiveRole == P2PRole.Client)
+                return _hostEndPoint != null && IsPrivateLanAddress(_hostEndPoint.Address);
+
+            if (_peers.Count == 0) return false;
+            foreach (var p in _peers.Values)
+            {
+                if (!IsPrivateLanAddress(p.EndPoint.Address))
+                    return false;
+            }
+            return true;
+        }
+    }
+
+    public static bool IsPrivateLanAddress(IPAddress ip)
+    {
+        if (IPAddress.IsLoopback(ip)) return true;
+        var b = ip.GetAddressBytes();
+        if (b.Length != 4) return false;
+        // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16
+        return b[0] == 10 ||
+               (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+               (b[0] == 192 && b[1] == 168) ||
+               (b[0] == 169 && b[1] == 254);
+    }
+
     public void StartHost(int preferredPort)
     {
         Stop();
+        _preferredBroadcastPort = preferredPort;
 
         try
         {
@@ -71,7 +124,6 @@ public sealed class P2PTransport : IDisposable
         }
         catch (SocketException)
         {
-            // Fall back to an ephemeral port if preferredPort is in use (e.g. multiple local instances)
             _udp = new UdpClient(0);
         }
 
@@ -79,14 +131,19 @@ public sealed class P2PTransport : IDisposable
         LocalPort = ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
         ActiveRole = P2PRole.Host;
         StartReceiveLoop();
-        QueryStunServersAsync();
 
-        MelonLogger.Msg($"[P2P] Host started on UDP port {LocalPort}.");
+        if (!Settings.LanOnlyBypassStun)
+        {
+            QueryStunServersAsync();
+        }
+
+        MelonLogger.Msg($"[P2P] Host started on UDP port {LocalPort}{(Settings.LanOnlyBypassStun ? " (LAN-Only, STUN bypassed)" : "")}.");
     }
 
     public void StartClient(string? hostIp = null, int port = 0)
     {
         Stop();
+        _preferredBroadcastPort = port > 0 ? port : (int)Settings.Port;
 
         _udp = new UdpClient(0);
         ConfigureSocket(_udp);
@@ -94,7 +151,11 @@ public sealed class P2PTransport : IDisposable
         ActiveRole = P2PRole.Client;
         _clientConnected = false;
         StartReceiveLoop();
-        QueryStunServersAsync();
+
+        if (!Settings.LanOnlyBypassStun)
+        {
+            QueryStunServersAsync();
+        }
 
         if (!string.IsNullOrWhiteSpace(hostIp) && port > 0)
         {
@@ -112,14 +173,17 @@ public sealed class P2PTransport : IDisposable
         }
         else
         {
-            MelonLogger.Msg($"[P2P] Auto-Client ready on local UDP port {LocalPort}. Waiting for Host candidates from lobby...");
+            // Also send an immediate local subnet broadcast handshake for ultra-fast LAN discovery!
+            try
+            {
+                SendControl(new IPEndPoint(IPAddress.Broadcast, _preferredBroadcastPort), P2PPacketType.Handshake, Array.Empty<byte>());
+            }
+            catch { }
+
+            MelonLogger.Msg($"[P2P] Auto-Client ready on local UDP port {LocalPort}. Searching on LAN + lobby...");
         }
     }
 
-    /// <summary>
-    /// Registers remote candidate endpoints (LAN, Tailscale/ZeroTier, STUN public IP:Port)
-    /// received via the NK lobby and immediately sends UDP hole-punch / handshake packets.
-    /// </summary>
     public void AddRemoteCandidates(IEnumerable<IPEndPoint> candidates)
     {
         if (!IsRunning) return;
@@ -127,11 +191,11 @@ public sealed class P2PTransport : IDisposable
         bool addedAny = false;
         foreach (var ep in candidates)
         {
-            if (ep.Port <= 0 || IPAddress.IsLoopback(ep.Address))
-            {
-                if (!ep.Address.Equals(IPAddress.Loopback))
-                    continue;
-            }
+            if (ep.Port <= 0) continue;
+            if (IPAddress.IsLoopback(ep.Address) && !ep.Address.Equals(IPAddress.Loopback))
+                continue;
+            if (Settings.LanOnlyBypassStun && !IsPrivateLanAddress(ep.Address))
+                continue;
 
             if (_punchCandidates.Add(ep))
             {
@@ -150,17 +214,14 @@ public sealed class P2PTransport : IDisposable
     }
 
     /// <summary>
-    /// Returns all reachable IPv4 endpoints (STUN public IP:Port + LAN/Tailscale/ZeroTier).
+    /// Returns reachable IPv4 endpoints with private LAN addresses prioritized FIRST
+    /// so LAN peers always connect over local Ethernet/Wi-Fi instead of NAT hairpinning.
     /// </summary>
     public List<IPEndPoint> GetAdvertiseCandidates()
     {
-        var list = new List<IPEndPoint>();
-        if (!IsRunning || LocalPort <= 0) return list;
-
-        if (PublicEndPoint != null)
-        {
-            list.Add(PublicEndPoint);
-        }
+        var lanList = new List<IPEndPoint>();
+        var otherList = new List<IPEndPoint>();
+        if (!IsRunning || LocalPort <= 0) return lanList;
 
         try
         {
@@ -175,19 +236,26 @@ public sealed class P2PTransport : IDisposable
                     if (IPAddress.IsLoopback(ua.Address)) continue;
 
                     var ep = new IPEndPoint(ua.Address, LocalPort);
-                    if (!list.Contains(ep))
+                    if (IsPrivateLanAddress(ua.Address))
                     {
-                        list.Add(ep);
+                        if (!lanList.Contains(ep)) lanList.Add(ep);
+                    }
+                    else if (!Settings.LanOnlyBypassStun)
+                    {
+                        if (!otherList.Contains(ep)) otherList.Add(ep);
                     }
                 }
             }
         }
-        catch
+        catch { }
+
+        if (!Settings.LanOnlyBypassStun && PublicEndPoint != null && !otherList.Contains(PublicEndPoint))
         {
-            // Ignore network interface enumeration errors
+            otherList.Add(PublicEndPoint);
         }
 
-        return list;
+        lanList.AddRange(otherList);
+        return lanList;
     }
 
     public void Stop()
@@ -201,10 +269,7 @@ public sealed class P2PTransport : IDisposable
                 SendControl(peer.EndPoint, P2PPacketType.Disconnect, Array.Empty<byte>());
             }
         }
-        catch
-        {
-            // Ignore shutdown errors
-        }
+        catch { }
 
         _cts?.Cancel();
         _udp.Close();
@@ -220,11 +285,20 @@ public sealed class P2PTransport : IDisposable
         while (_rawInbox.TryDequeue(out _)) { }
 
         ActiveRole = P2PRole.Disabled;
+        ResetTelemetry();
+        MelonLogger.Msg("[P2P] Transport stopped.");
+    }
+
+    private void ResetTelemetry()
+    {
         LastPingMs = -1;
+        LatestPingSampleMs = -1;
+        MinPingMs = -1;
+        MaxPingMs = -1;
+        JitterMs = 0;
         PacketsSent = 0;
         PacketsReceived = 0;
         Retransmissions = 0;
-        MelonLogger.Msg("[P2P] Transport stopped.");
     }
 
     public void SendGamePayload(byte[] payload)
@@ -264,14 +338,19 @@ public sealed class P2PTransport : IDisposable
 
         var now = _clock.ElapsedMilliseconds;
 
-        // Periodically send punch/handshake probes to candidates while establishing connection
-        if (_punchCandidates.Count > 0 && now - _lastPunchAttemptMs >= 500)
+        // Periodically send punch/handshake probes while connecting
+        if (now - _lastPunchAttemptMs >= 400)
         {
             if (ActiveRole == P2PRole.Client && !_clientConnected)
             {
                 SendPunchToCandidates();
+                // Also try LAN broadcast discovery if no host yet
+                if (_punchCandidates.Count == 0 || Settings.LanOnlyBypassStun)
+                {
+                    try { SendControl(new IPEndPoint(IPAddress.Broadcast, _preferredBroadcastPort), P2PPacketType.Handshake, Array.Empty<byte>()); } catch { }
+                }
             }
-            else if (ActiveRole == P2PRole.Host && _peers.Count == 0)
+            else if (ActiveRole == P2PRole.Host && _peers.Count == 0 && _punchCandidates.Count > 0)
             {
                 SendPunchToCandidates();
             }
@@ -284,7 +363,9 @@ public sealed class P2PTransport : IDisposable
         }
 
         // 2. Retransmit unacked reliable packets and check peer timeouts
+        long retransmitMs = IsLanConnection ? 35 : RetransmitIntervalMs;
         List<string>? timedOutPeers = null;
+
         foreach (var (key, peer) in _peers)
         {
             if (now - peer.LastSeenMs > PeerTimeoutMs)
@@ -296,7 +377,7 @@ public sealed class P2PTransport : IDisposable
 
             foreach (var pending in peer.InFlight.Values)
             {
-                if (now - pending.LastSentMs >= RetransmitIntervalMs)
+                if (now - pending.LastSentMs >= retransmitMs)
                 {
                     SendRawBytes(peer.EndPoint, pending.WirePacket);
                     pending.LastSentMs = now;
@@ -322,7 +403,6 @@ public sealed class P2PTransport : IDisposable
 
     private void ProcessRawPacket(IPEndPoint sender, byte[] buffer, long now, Action<IncomingPayload> onGamePayload)
     {
-        // Check for STUN binding response (public NAT address)
         if (StunClient.IsStunPacket(buffer))
         {
             if (StunClient.TryParseBindingResponse(buffer, out var mapped) && mapped != null)
@@ -372,20 +452,33 @@ public sealed class P2PTransport : IDisposable
                 SendControl(sender, P2PPacketType.HandshakeAck, Array.Empty<byte>());
                 if (isNew)
                 {
-                    MelonLogger.Msg($"[P2P] Peer connected: {sender} (total: {_peers.Count})");
+                    string lanTag = IsPrivateLanAddress(sender.Address) ? " [LAN]" : "";
+                    MelonLogger.Msg($"[P2P] Peer connected: {sender}{lanTag} (total: {_peers.Count})");
+                    SendPing();
                 }
                 break;
             }
 
             case P2PPacketType.HandshakeAck when ActiveRole == P2PRole.Client:
             {
-                if (!_clientConnected)
+                // If already connected via public IP, upgrade to LAN if a LAN HandshakeAck arrives!
+                bool shouldSwitchToLan = _clientConnected && _hostEndPoint != null &&
+                                         !IsPrivateLanAddress(_hostEndPoint.Address) &&
+                                         IsPrivateLanAddress(sender.Address);
+
+                if (!_clientConnected || shouldSwitchToLan)
                 {
+                    if (shouldSwitchToLan && _hostEndPoint != null)
+                    {
+                        _peers.Remove(_hostEndPoint.ToString());
+                    }
+
                     _hostEndPoint = sender;
                     _clientConnected = true;
                     var hostPeer = GetOrCreatePeer(sender, now);
                     hostPeer.LastSeenMs = now;
-                    MelonLogger.Msg($"[P2P] Connected to Host automatically via {sender}!");
+                    string lanTag = IsPrivateLanAddress(sender.Address) ? " [LAN]" : "";
+                    MelonLogger.Msg($"[P2P] Connected to Host automatically via {sender}{lanTag}!");
                     SendPing();
                 }
                 break;
@@ -393,7 +486,7 @@ public sealed class P2PTransport : IDisposable
 
             case P2PPacketType.Ping:
             {
-                // Already answered immediately on the UDP receive thread for accurate RTT
+                // Already answered immediately on the background UDP receive thread
                 break;
             }
 
@@ -402,11 +495,28 @@ public sealed class P2PTransport : IDisposable
                 if (buffer.Length >= 13)
                 {
                     var sentTime = BitConverter.ToInt64(buffer, 5);
-                    double sample = Math.Max(1.0, now - sentTime);
-                    LastPingMs = LastPingMs < 0 ? sample : (LastPingMs * 0.7 + sample * 0.3);
+                    double sample = Math.Max(0.5, now - sentTime);
+                    LatestPingSampleMs = sample;
+
+                    if (LastPingMs < 0)
+                    {
+                        LastPingMs = sample;
+                        MinPingMs = sample;
+                        MaxPingMs = sample;
+                        JitterMs = 0;
+                    }
+                    else
+                    {
+                        double diff = Math.Abs(sample - LastPingMs);
+                        JitterMs = JitterMs * 0.8 + diff * 0.2;
+                        LastPingMs = LastPingMs * 0.7 + sample * 0.3;
+                        if (sample < MinPingMs) MinPingMs = sample;
+                        if (sample > MaxPingMs) MaxPingMs = sample;
+                    }
+
                     if (Settings.VerbosePacketLogging)
                     {
-                        MelonLogger.Msg($"[P2P] RTT to {sender}: {sample:F0} ms (avg: {LastPingMs:F0} ms)");
+                        MelonLogger.Msg($"[P2P] RTT to {sender}: {sample:F1} ms (avg: {LastPingMs:F1} ms, jitter: {JitterMs:F1} ms)");
                     }
                 }
                 break;
@@ -439,8 +549,6 @@ public sealed class P2PTransport : IDisposable
                 var msgId = BitConverter.ToUInt32(buffer, 9);
                 var fragIndex = BitConverter.ToUInt16(buffer, 13);
                 var fragCount = BitConverter.ToUInt16(buffer, 15);
-
-                // ACK is already sent immediately on the UDP receive thread
 
                 if (seq < peer.NextExpectedSeq || peer.ReceiveBuffer.ContainsKey(seq))
                     return;
@@ -526,10 +634,7 @@ public sealed class P2PTransport : IDisposable
                         udp.Send(req, req.Length, new IPEndPoint(ipv4, port));
                     }
                 }
-                catch
-                {
-                    // Try next STUN server
-                }
+                catch { }
             }
         });
     }
@@ -655,7 +760,6 @@ public sealed class P2PTransport : IDisposable
                     var remote = result.RemoteEndPoint;
 
                     // Reply to Ping and ACK ReliableFragment immediately on the background thread
-                    // so Unity frame hitches never inflate RTT or trigger spurious retransmissions.
                     if (buf.Length >= 5 && BitConverter.ToUInt32(buf, 0) == MagicHeader)
                     {
                         var pktType = (P2PPacketType)buf[4];
@@ -703,13 +807,18 @@ public sealed class P2PTransport : IDisposable
     {
         try
         {
+            udp.EnableBroadcast = true;
+            udp.Client.SendBufferSize = 256 * 1024;
+            udp.Client.ReceiveBufferSize = 256 * 1024;
+        }
+        catch { }
+
+        try
+        {
             const int SIO_UDP_CONNRESET = -1744830452;
             udp.Client.IOControl((IOControlCode)SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null);
         }
-        catch
-        {
-            // Ignore on non-Windows platforms
-        }
+        catch { }
     }
 
     public void Dispose() => Stop();
