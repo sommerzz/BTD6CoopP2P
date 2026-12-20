@@ -28,30 +28,22 @@ public class Settings : ModSettings
 
     public static readonly ModSettingBool LanTurboMode = new(true)
     {
-        displayName = "LAN Turbo Mode",
-        description = "Automatically enables ultra-low latency optimizations when connected to a local LAN peer: 50Hz step signoffs, ~38ms input buffer, same-frame UDP drain, reduced desync checksum spam, and bypassed NK relay latency probes."
+        displayName = "LAN Fast Mode",
+        description = "Automatically uses tighter (but desync-safe) lockstep timing and same-frame UDP draining when connected to a local LAN peer."
     };
 
     public static readonly ModSettingBool LanOnlyBypassStun = new(false)
     {
         displayName = "LAN-Only (Bypass External STUN)",
-        description = "Enable when playing strictly on the same local network to completely skip external STUN servers and use local LAN IPs + UDP broadcast discovery only."
+        description = "Enable when playing strictly on the same local network to skip external STUN servers and use local LAN IPs + UDP broadcast discovery only."
     };
 
-    public static readonly ModSettingInt LanTargetInputDelayMs = new(38)
+    public static readonly ModSettingInt LanTargetInputDelayMs = new(75)
     {
         displayName = "LAN Input Buffer Floor (ms)",
-        description = "Minimum lockstep input delay in milliseconds during LAN Turbo Mode. Lower = snappier Play/upgrades; raise slightly (e.g. 50-65) if bloons ever stutter.",
-        min = 25,
-        max = 120
-    };
-
-    public static readonly ModSettingInt LanSignoffRateHz = new(50)
-    {
-        displayName = "LAN Signoff Rate (Hz)",
-        description = "How often lockstep step signoffs are sent per second in LAN Turbo Mode (higher keeps bloons smooth at low input delay).",
-        min = 20,
-        max = 60
+        description = "Minimum lockstep input delay in milliseconds on LAN. Default 75ms (~5 ticks) is fast and desync-safe. Raise slightly if non-host ever resyncs.",
+        min = 50,
+        max = 180
     };
 
     public static readonly ModSettingBool InterceptNKTraffic = new(true)

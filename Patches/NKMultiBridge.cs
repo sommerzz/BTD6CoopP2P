@@ -42,21 +42,8 @@ public static class NKMultiBridge
             Transport.PollMainThread(HandleIncomingP2PPayload);
         }
 
-        // 2. In LAN Turbo Mode, bypass unnecessary NK relay latency measurement probes so
-        //    slow NK relay spikes never trigger lag warnings or inflate lockstep InputDelay.
-        if (Settings.LanTurboMode && Transport is { IsConnected: true, IsLanConnection: true })
-        {
-            try
-            {
-                double elapsed = NKMultiGameInterface.ElapsedTime.TotalSeconds;
-                var farFuture = Il2CppSystem.TimeSpan.FromSeconds(elapsed + 60.0);
-                if (gameInterface.NextLatencyCheckAtElapsedTime.TotalSeconds < elapsed + 30.0)
-                {
-                    gameInterface.NextLatencyCheckAtElapsedTime = farFuture;
-                }
-            }
-            catch { }
-        }
+        // Note: We intentionally keep NK's periodic relay latency/keepalive checks intact
+        // so Ninja Kiwi's session/reward verification stays 100% healthy for all players.
 
         var conn = gameInterface.relayConnection;
         if (conn == null)

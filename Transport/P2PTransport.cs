@@ -51,6 +51,7 @@ public sealed class P2PTransport : IDisposable
     private bool _clientConnected;
     private long _lastPunchAttemptMs;
     private int _preferredBroadcastPort = 27066;
+    private uint _sessionId;
 
     public P2PRole ActiveRole { get; private set; } = P2PRole.Disabled;
     public bool IsRunning => _udp != null;
@@ -128,6 +129,7 @@ public sealed class P2PTransport : IDisposable
         }
 
         ConfigureSocket(_udp);
+        _sessionId = (uint)Random.Shared.Next(1, int.MaxValue);
         LocalPort = ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
         ActiveRole = P2PRole.Host;
         StartReceiveLoop();
@@ -147,6 +149,7 @@ public sealed class P2PTransport : IDisposable
 
         _udp = new UdpClient(0);
         ConfigureSocket(_udp);
+        _sessionId = (uint)Random.Shared.Next(1, int.MaxValue);
         LocalPort = ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
         ActiveRole = P2PRole.Client;
         _clientConnected = false;
@@ -176,7 +179,7 @@ public sealed class P2PTransport : IDisposable
             // Also send an immediate local subnet broadcast handshake for ultra-fast LAN discovery!
             try
             {
-                SendControl(new IPEndPoint(IPAddress.Broadcast, _preferredBroadcastPort), P2PPacketType.Handshake, Array.Empty<byte>());
+                SendControl(new IPEndPoint(IPAddress.Broadcast, _preferredBroadcastPort), P2PPacketType.Handshake, BitConverter.GetBytes(_sessionId));
             }
             catch { }
 
@@ -347,7 +350,7 @@ public sealed class P2PTransport : IDisposable
                 // Also try LAN broadcast discovery if no host yet
                 if (_punchCandidates.Count == 0 || Settings.LanOnlyBypassStun)
                 {
-                    try { SendControl(new IPEndPoint(IPAddress.Broadcast, _preferredBroadcastPort), P2PPacketType.Handshake, Array.Empty<byte>()); } catch { }
+                    try { SendControl(new IPEndPoint(IPAddress.Broadcast, _preferredBroadcastPort), P2PPacketType.Handshake, BitConverter.GetBytes(_sessionId)); } catch { }
                 }
             }
             else if (ActiveRole == P2PRole.Host && _peers.Count == 0 && _punchCandidates.Count > 0)
@@ -433,23 +436,25 @@ public sealed class P2PTransport : IDisposable
             {
                 if (ActiveRole == P2PRole.Host)
                 {
-                    var peer = GetOrCreatePeer(sender, now);
+                    uint remoteSession = buffer.Length >= 9 ? BitConverter.ToUInt32(buffer, 5) : 0;
+                    var peer = GetOrResetPeer(sender, now, remoteSession);
                     peer.LastSeenMs = now;
-                    SendControl(sender, P2PPacketType.HandshakeAck, Array.Empty<byte>());
+                    SendControl(sender, P2PPacketType.HandshakeAck, BitConverter.GetBytes(_sessionId));
                 }
                 else if (ActiveRole == P2PRole.Client && !_clientConnected)
                 {
-                    SendControl(sender, P2PPacketType.Handshake, Array.Empty<byte>());
+                    SendControl(sender, P2PPacketType.Handshake, BitConverter.GetBytes(_sessionId));
                 }
                 break;
             }
 
             case P2PPacketType.Handshake when ActiveRole == P2PRole.Host:
             {
-                bool isNew = !_peers.ContainsKey(key);
-                var peer = GetOrCreatePeer(sender, now);
+                uint remoteSession = buffer.Length >= 9 ? BitConverter.ToUInt32(buffer, 5) : 0;
+                bool isNew = !_peers.TryGetValue(key, out var prev) || (remoteSession != 0 && prev.RemoteSessionId != remoteSession);
+                var peer = GetOrResetPeer(sender, now, remoteSession);
                 peer.LastSeenMs = now;
-                SendControl(sender, P2PPacketType.HandshakeAck, Array.Empty<byte>());
+                SendControl(sender, P2PPacketType.HandshakeAck, BitConverter.GetBytes(_sessionId));
                 if (isNew)
                 {
                     string lanTag = IsPrivateLanAddress(sender.Address) ? " [LAN]" : "";
@@ -461,12 +466,14 @@ public sealed class P2PTransport : IDisposable
 
             case P2PPacketType.HandshakeAck when ActiveRole == P2PRole.Client:
             {
-                // If already connected via public IP, upgrade to LAN if a LAN HandshakeAck arrives!
+                uint remoteSession = buffer.Length >= 9 ? BitConverter.ToUInt32(buffer, 5) : 0;
+                bool sessionChanged = _peers.TryGetValue(key, out var existingHost) &&
+                                      remoteSession != 0 && existingHost.RemoteSessionId != remoteSession;
                 bool shouldSwitchToLan = _clientConnected && _hostEndPoint != null &&
                                          !IsPrivateLanAddress(_hostEndPoint.Address) &&
                                          IsPrivateLanAddress(sender.Address);
 
-                if (!_clientConnected || shouldSwitchToLan)
+                if (!_clientConnected || shouldSwitchToLan || sessionChanged)
                 {
                     if (shouldSwitchToLan && _hostEndPoint != null)
                     {
@@ -475,7 +482,7 @@ public sealed class P2PTransport : IDisposable
 
                     _hostEndPoint = sender;
                     _clientConnected = true;
-                    var hostPeer = GetOrCreatePeer(sender, now);
+                    var hostPeer = GetOrResetPeer(sender, now, remoteSession);
                     hostPeer.LastSeenMs = now;
                     string lanTag = IsPrivateLanAddress(sender.Address) ? " [LAN]" : "";
                     MelonLogger.Msg($"[P2P] Connected to Host automatically via {sender}{lanTag}!");
@@ -608,10 +615,11 @@ public sealed class P2PTransport : IDisposable
     {
         _lastPunchAttemptMs = _clock.ElapsedMilliseconds;
         var packetType = ActiveRole == P2PRole.Client ? P2PPacketType.Handshake : P2PPacketType.Punch;
+        var sessionBytes = BitConverter.GetBytes(_sessionId);
 
         foreach (var candidate in _punchCandidates)
         {
-            SendControl(candidate, packetType, Array.Empty<byte>());
+            SendControl(candidate, packetType, sessionBytes);
         }
     }
 
@@ -737,7 +745,18 @@ public sealed class P2PTransport : IDisposable
         var key = endPoint.ToString();
         if (!_peers.TryGetValue(key, out var peer))
         {
-            peer = new PeerState(endPoint, now);
+            peer = new PeerState(endPoint, now, 0);
+            _peers[key] = peer;
+        }
+        return peer;
+    }
+
+    private PeerState GetOrResetPeer(IPEndPoint endPoint, long now, uint remoteSessionId)
+    {
+        var key = endPoint.ToString();
+        if (!_peers.TryGetValue(key, out var peer) || (remoteSessionId != 0 && peer.RemoteSessionId != remoteSessionId))
+        {
+            peer = new PeerState(endPoint, now, remoteSessionId);
             _peers[key] = peer;
         }
         return peer;
@@ -827,6 +846,7 @@ public sealed class P2PTransport : IDisposable
     {
         public IPEndPoint EndPoint { get; }
         public long LastSeenMs { get; set; }
+        public uint RemoteSessionId { get; }
         public uint NextSendSeq { get; set; } = 1;
         public uint NextExpectedSeq { get; set; } = 1;
         public uint NextMessageId { get; set; } = 1;
@@ -834,10 +854,11 @@ public sealed class P2PTransport : IDisposable
         public SortedDictionary<uint, FragmentEntry> ReceiveBuffer { get; } = new();
         public Dictionary<uint, FragmentAssembly> PendingAssemblies { get; } = new();
 
-        public PeerState(IPEndPoint endPoint, long now)
+        public PeerState(IPEndPoint endPoint, long now, uint remoteSessionId)
         {
             EndPoint = endPoint;
             LastSeenMs = now;
+            RemoteSessionId = remoteSessionId;
         }
     }
 
